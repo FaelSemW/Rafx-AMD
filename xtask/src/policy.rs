@@ -42,11 +42,11 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ),
     (
         "docs/rafx-logo.png",
-        "the project's own logo, shown in the README (owner's picture, 2026-12-01)",
+        "the project's own Dark Roxo Cute logo, shown in the README (owner's picture, 2026-12-03)",
     ),
     (
         "apps/rafx/rafx.ico",
-        "the project's own icon, built into rafx.exe (owner's picture, 2026-12-01)",
+        "the project's own Dark Roxo Cute icon, built into rafx.exe (owner's picture, 2026-12-03)",
     ),
     (
         "crates/rafx-gpu/src/host.rs",

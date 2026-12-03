@@ -228,6 +228,55 @@ pub fn draw_cute_heart(dc: HDC, x: i32, y: i32, unit: i32) {
 }
 
 #[cfg(windows)]
+pub fn draw_app_icon(dc: HDC, x: i32, y: i32, size: i32) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, IMAGE_ICON, LR_SHARED, LoadImageW};
+    let sz = size.max(16);
+    // SAFETY: Loads the shared icon resource #1 embedded in rafx.exe and paints it cleanly onto `dc`.
+    unsafe {
+        let inst = GetModuleHandleW(std::ptr::null());
+        let icon = LoadImageW(inst, std::ptr::without_provenance(1), IMAGE_ICON, sz, sz, LR_SHARED);
+        if !icon.is_null() {
+            let _ = DrawIconEx(dc, x, y, icon, sz, sz, 0, std::ptr::null_mut(), DI_NORMAL);
+        } else {
+            draw_cute_heart(dc, x, y + sz / 4, (sz / 10).max(2));
+        }
+    }
+}
+
+/// Draws a sleek purple-pink vertical scrollbar inside `track`, returning the clickable thumb `RECT`.
+#[cfg(windows)]
+pub fn draw_scrollbar(
+    dc: HDC,
+    track: RECT,
+    offset: i32,
+    max_offset: i32,
+    visible_span: i32,
+    dpi: i32,
+) -> Option<RECT> {
+    if max_offset <= 0 || track.bottom - track.top < scale(24, dpi) {
+        return None;
+    }
+    let track_h = track.bottom - track.top;
+    let total = (max_offset + visible_span.max(1)).max(1);
+    let thumb_h = ((track_h as i64 * visible_span.max(1) as i64) / total as i64)
+        .clamp(scale(26, dpi) as i64, track_h as i64) as i32;
+    let travel = (track_h - thumb_h).max(1);
+    let clamped = offset.clamp(0, max_offset);
+    let thumb_y = track.top + ((travel as i64 * clamped as i64) / max_offset as i64) as i32;
+    let thumb = RECT {
+        left: track.left + 1,
+        top: thumb_y,
+        right: track.right - 1,
+        bottom: (thumb_y + thumb_h).min(track.bottom),
+    };
+    let rad = scale(6, dpi);
+    fill_round_card(dc, track, rad, colors::TRACK, colors::BORDER, 1);
+    fill_round_card(dc, thumb, rad, colors::PURPLE, colors::PINK_HOT, 1);
+    Some(thumb)
+}
+
+#[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
 pub fn draw_text(
     dc: HDC,

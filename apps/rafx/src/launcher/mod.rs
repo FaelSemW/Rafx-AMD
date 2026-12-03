@@ -10,17 +10,26 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 
 use model::{HardwareInfo, LauncherConfig, PrecompileState, SdkStatus, Tab, home_dir, inspect_sdks, load_config, save_config};
-use theme::{colors, draw_cute_heart, draw_gradient_bar, draw_progress_bar, draw_text, fill_rect, fill_round_card, scale, wide};
+use theme::{colors, draw_app_icon, draw_cute_heart, draw_gradient_bar, draw_progress_bar, draw_scrollbar, draw_text, fill_rect, fill_round_card, scale, wide};
 use worker::{ActiveProcesses, WM_WORKER_EVENT, WorkerEvent, detect_game_exe, launcher_dir, open_folder, pick_game_exe_dialog, probe_hardware, spawn_full_precompile, spawn_rafx_command};
 
-const WINDOW_W: i32 = 1020;
-const WINDOW_H: i32 = 720;
+const WINDOW_W: i32 = 1080;
+const WINDOW_H: i32 = 780;
+const MIN_WINDOW_W: i32 = 900;
+const MIN_WINDOW_H: i32 = 640;
+const MAX_LOG_LINES: usize = 1200;
 const DT_LEFT: u32 = 0x0;
 const DT_CENTER: u32 = 0x1;
 const DT_RIGHT: u32 = 0x2;
 const DT_VCENTER: u32 = 0x4;
 const DT_SINGLELINE: u32 = 0x20;
 const DT_END_ELLIPSIS: u32 = 0x8000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragBar {
+    MainScroll,
+    LogScroll,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
@@ -53,6 +62,9 @@ enum Action {
     ClearShaders,
     OpenRafxFolder,
     RefreshStatus,
+    LogTop,
+    LogBottom,
+    ToggleLogFollow,
 }
 
 #[derive(Clone)]
@@ -71,10 +83,22 @@ struct AppState {
     download_busy: Option<String>,
     status_banner: String,
     logs: VecDeque<String>,
+    log_scroll: i32,
+    log_max_scroll: i32,
+    log_visible_rows: i32,
+    log_auto_follow: bool,
+    log_rect: windows_sys::Win32::Foundation::RECT,
+    log_track_rect: windows_sys::Win32::Foundation::RECT,
+    log_thumb_rect: Option<windows_sys::Win32::Foundation::RECT>,
+    main_track_rect: windows_sys::Win32::Foundation::RECT,
+    main_thumb_rect: Option<windows_sys::Win32::Foundation::RECT>,
+    dragging: Option<(DragBar, i32, i32)>,
+    suppress_click: bool,
     hits: Vec<HitRegion>,
     hover: Option<usize>,
     scroll_y: i32,
     max_scroll: i32,
+    body_span_h: i32,
     procs: Arc<ActiveProcesses>,
     tx: mpsc::Sender<WorkerEvent>,
     rx: mpsc::Receiver<WorkerEvent>,
@@ -88,6 +112,7 @@ impl AppState {
         let hw = HardwareInfo::default();
         let sdks = inspect_sdks(&launcher_dir(), &hw);
         let (tx, rx) = mpsc::channel();
+        let empty = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
         Self {
             tab: Tab::Play,
             cfg,
@@ -100,10 +125,22 @@ impl AppState {
             logs: VecDeque::from([
                 "Rafx Launcher pronto — Americas | Rafx ♥ (30 FPS Real + Face Fix ON)".to_owned(),
             ]),
+            log_scroll: 0,
+            log_max_scroll: 0,
+            log_visible_rows: 1,
+            log_auto_follow: true,
+            log_rect: empty,
+            log_track_rect: empty,
+            log_thumb_rect: None,
+            main_track_rect: empty,
+            main_thumb_rect: None,
+            dragging: None,
+            suppress_click: false,
             hits: Vec::new(),
             hover: None,
             scroll_y: 0,
             max_scroll: 0,
+            body_span_h: 400,
             procs: Arc::new(ActiveProcesses::default()),
             tx,
             rx,
@@ -112,10 +149,16 @@ impl AppState {
     }
 
     fn push_log(&mut self, line: String) {
-        if self.logs.len() >= 120 {
+        if self.logs.len() >= MAX_LOG_LINES {
             self.logs.pop_front();
+            if !self.log_auto_follow && self.log_scroll > 0 {
+                self.log_scroll -= 1;
+            }
         }
         self.logs.push_back(line);
+        if self.log_auto_follow {
+            self.log_scroll = i32::MAX;
+        }
     }
 
     fn persist(&mut self) {
@@ -244,7 +287,15 @@ impl AppState {
                 }
             }
             Action::SetConsole(v) => { self.cfg.console = v.to_owned(); self.persist(); }
-            Action::SetPreset(v) => { self.cfg.preset = v.to_owned(); self.persist(); }
+            Action::SetPreset(v) => {
+                self.cfg.apply_preset(v);
+                self.persist();
+                self.status_banner = match v {
+                    "lite" => "Modo Lite (6 GB VRAM / 16 GB RAM) aplicado — Series S, FG Off, 30 FPS ♥".to_owned(),
+                    "ultra" => "Modo Ultra Performance aplicado — uso mínimo de VRAM".to_owned(),
+                    _ => "Modo Equilibrado aplicado — 30 FPS Estável + Face Fix ON".to_owned(),
+                };
+            }
             Action::SetFps(v) => { self.cfg.fps = v.to_owned(); self.persist(); }
             Action::SetRes(v) => { self.cfg.res = v.to_owned(); self.persist(); }
             Action::SetDlss(v) => { self.cfg.dlss = v.to_owned(); self.persist(); }
@@ -302,6 +353,20 @@ impl AppState {
                 self.refresh_sdks();
                 self.status_banner = "Status dos SDKs e cache Rafx atualizado!".to_owned();
             }
+            Action::LogTop => {
+                self.log_auto_follow = false;
+                self.log_scroll = 0;
+            }
+            Action::LogBottom => {
+                self.log_auto_follow = true;
+                self.log_scroll = self.log_max_scroll;
+            }
+            Action::ToggleLogFollow => {
+                self.log_auto_follow = !self.log_auto_follow;
+                if self.log_auto_follow {
+                    self.log_scroll = self.log_max_scroll;
+                }
+            }
         }
     }
 }
@@ -318,19 +383,21 @@ mod ui {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-        EndPaint, IntersectClipRect, InvalidateRect, PAINTSTRUCT, SRCCOPY, SelectClipRgn,
-        SelectObject,
+        EndPaint, IntersectClipRect, InvalidateRect, PAINTSTRUCT, RestoreDC, SRCCOPY, SaveDC,
+        ScreenToClient, SelectClipRgn, SelectObject,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-        GetMessageW, GetSystemMetrics, IDC_ARROW, LoadCursorW, LoadIconW, MSG, PostQuitMessage,
-        RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow, ShowWindow,
-        TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+        GetMessageW, GetSystemMetrics, IDC_ARROW, LoadCursorW, LoadIconW, MINMAXINFO, MSG,
+        PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetForegroundWindow,
+        ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZE, WNDCLASSEXW,
+        WS_OVERLAPPEDWINDOW,
     };
 
     fn dpi_of(hwnd: HWND) -> i32 {
@@ -407,6 +474,48 @@ mod ui {
         }
     }
 
+    fn layout_chips_row(
+        dc: windows_sys::Win32::Graphics::Gdi::HDC,
+        mut st: Option<&mut AppState>,
+        bounds: [i32; 3],
+        title: &str,
+        items: &[(&str, Action, bool)],
+        dpi: i32,
+    ) -> i32 {
+        let [x, y, w] = bounds;
+        let s = |v| scale(v, dpi);
+        if st.is_some() {
+            draw_text(
+                dc,
+                title,
+                RECT { left: x, top: y, right: x + w, bottom: y + s(20) },
+                12,
+                600,
+                colors::LABEL,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                dpi,
+                false,
+            );
+        }
+        let mut cx = x;
+        let mut cy = y + s(24);
+        let h = s(28);
+        let gap = s(6);
+        for (label, action, active) in items {
+            let chip_w = (s(24) + s((label.chars().count() as i32) * 7)).clamp(s(58), w);
+            if cx + chip_w > x + w && cx > x {
+                cx = x;
+                cy += h + gap;
+            }
+            if let Some(state) = st.as_deref_mut() {
+                let r = RECT { left: cx, top: cy, right: cx + chip_w, bottom: cy + h };
+                draw_button(dc, state, r, label, action.clone(), btn_style(*active, false), dpi);
+            }
+            cx += chip_w + gap;
+        }
+        cy + h + s(12)
+    }
+
     fn draw_chips_row(
         dc: windows_sys::Win32::Graphics::Gdi::HDC,
         st: &mut AppState,
@@ -415,64 +524,139 @@ mod ui {
         items: &[(&str, Action, bool)],
         dpi: i32,
     ) -> i32 {
-        let [x, y, w] = bounds;
+        layout_chips_row(dc, Some(st), bounds, title, items, dpi)
+    }
+
+    fn measure_chips_rows(w: i32, rows: &[&[(&str, Action, bool)]], dpi: i32) -> i32 {
+        let dummy = std::ptr::null_mut();
+        let mut y = scale(42, dpi);
+        for items in rows {
+            y = layout_chips_row(dummy, None, [0, y, w], "", items, dpi);
+        }
+        y + scale(8, dpi)
+    }
+
+    fn paint_log_card(
+        dc: windows_sys::Win32::Graphics::Gdi::HDC,
+        st: &mut AppState,
+        r: RECT,
+        title: &str,
+        accent: u32,
+        dpi: i32,
+    ) {
         let s = |v| scale(v, dpi);
+        st.log_rect = r;
+        fill_round_card(dc, r, s(12), colors::CARD_ALT, colors::BORDER, 1);
+
+        let follow_lbl = if st.log_auto_follow { "[x] Seguir" } else { "[ ] Seguir" };
+        let ctrl_right = r.right - s(12);
+        let follow_r = RECT { left: ctrl_right - s(92), top: r.top + s(6), right: ctrl_right, bottom: r.top + s(28) };
+        let bot_r = RECT { left: follow_r.left - s(56), top: r.top + s(6), right: follow_r.left - s(6), bottom: r.top + s(28) };
+        let top_r = RECT { left: bot_r.left - s(58), top: r.top + s(6), right: bot_r.left - s(6), bottom: r.top + s(28) };
+        draw_button(dc, st, top_r, "Topo", Action::LogTop, BtnStyle::Normal, dpi);
+        draw_button(dc, st, bot_r, "Fim", Action::LogBottom, BtnStyle::Normal, dpi);
+        draw_button(dc, st, follow_r, follow_lbl, Action::ToggleLogFollow, btn_style(st.log_auto_follow, false), dpi);
+
         draw_text(
             dc,
             title,
-            RECT { left: x, top: y, right: x + w, bottom: y + s(20) },
+            RECT { left: r.left + s(14), top: r.top + s(6), right: top_r.left - s(10), bottom: r.top + s(28) },
             12,
             600,
-            colors::LABEL,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            accent,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             dpi,
             false,
         );
-        let mut cx = x;
-        let mut cy = y + s(24);
-        let h = s(28);
-        let gap = s(6);
-        for (label, action, active) in items {
-            let chip_w = (s(22) + s((label.chars().count() as i32) * 7)).clamp(s(58), w);
-            if cx + chip_w > x + w && cx > x {
-                cx = x;
-                cy += h + gap;
-            }
-            let r = RECT { left: cx, top: cy, right: cx + chip_w, bottom: cy + h };
-            draw_button(dc, st, r, label, action.clone(), btn_style(*active, false), dpi);
-            cx += chip_w + gap;
+
+        let top = r.top + s(34);
+        let bot = (r.bottom - s(10)).max(top + s(24));
+        let line_h = s(18);
+        let visible_rows = ((bot - top) / line_h).max(1);
+        let total = st.logs.len() as i32;
+        let max_scroll = (total - visible_rows).max(0);
+        st.log_visible_rows = visible_rows;
+        st.log_max_scroll = max_scroll;
+        if st.log_auto_follow {
+            st.log_scroll = max_scroll;
+        } else {
+            st.log_scroll = st.log_scroll.clamp(0, max_scroll);
         }
-        cy + h + s(12)
+
+        let sb_pad = if max_scroll > 0 { s(28) } else { s(14) };
+        st.log_track_rect = RECT { left: r.right - s(20), top, right: r.right - s(8), bottom: bot };
+        st.log_thumb_rect = draw_scrollbar(dc, st.log_track_rect, st.log_scroll, max_scroll, visible_rows, dpi);
+
+        // SAFETY: Saves active GDI clip state, clips log viewport strictly, and restores afterward.
+        let saved = unsafe { SaveDC(dc) };
+        // SAFETY: Restricts line rendering cleanly inside the visible log box.
+        unsafe { IntersectClipRect(dc, r.left + s(10), top, (r.right - sb_pad).max(r.left + s(40)), bot) };
+        let mut ly = top;
+        for line in st.logs.iter().skip(st.log_scroll as usize).take(visible_rows as usize) {
+            draw_text(
+                dc,
+                line,
+                RECT { left: r.left + s(14), top: ly, right: r.right - sb_pad, bottom: ly + line_h },
+                11,
+                400,
+                colors::LABEL,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                dpi,
+                true,
+            );
+            ly += line_h;
+        }
+        // SAFETY: Pops inner log viewport clip back to caller's clip region.
+        unsafe { RestoreDC(dc, saved) };
     }
 
     fn paint(dc: windows_sys::Win32::Graphics::Gdi::HDC, client: RECT, st: &mut AppState, dpi: i32) {
         let s = |v| scale(v, dpi);
+        let empty = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         st.hits.clear();
+        st.log_rect = empty;
+        st.log_track_rect = empty;
+        st.log_thumb_rect = None;
+        st.main_track_rect = empty;
+        st.main_thumb_rect = None;
 
         fill_rect(dc, client, colors::BG);
         draw_gradient_bar(dc, 0, 0, client.right, s(4));
 
-        // Top Header Card
-        let header_h = s(98);
+        // Top Header Card with Neon Kuromi icon
+        let advice = st.hw.advice();
+        let header_h = if advice.is_some() { s(114) } else { s(98) };
         fill_rect(dc, RECT { left: 0, top: s(4), right: client.right, bottom: header_h }, colors::HEADER);
         fill_rect(dc, RECT { left: 0, top: header_h - 1, right: client.right, bottom: header_h }, colors::BORDER);
 
+        draw_app_icon(dc, s(20), s(13), s(36));
         draw_text(
             dc,
             "Rafx Launcher",
-            RECT { left: s(20), top: s(14), right: s(260), bottom: s(46) },
-            23,
+            RECT { left: s(64), top: s(12), right: s(232), bottom: s(42) },
+            22,
             700,
             colors::TEXT,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             dpi,
             false,
         );
-        draw_cute_heart(dc, s(174), s(21), s(3));
+        draw_cute_heart(dc, s(234), s(18), s(3));
+        draw_text(
+            dc,
+            "Americas | Dark Roxo Cute",
+            RECT { left: s(272), top: s(14), right: client.right - s(20), bottom: s(40) },
+            11,
+            600,
+            colors::PINK,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            dpi,
+            false,
+        );
         draw_text(
             dc,
             &st.hw.summary(),
-            RECT { left: s(20), top: s(46), right: client.right - s(20), bottom: s(64) },
+            RECT { left: s(64), top: s(42), right: client.right - s(20), bottom: s(59) },
             11,
             400,
             colors::LILAC,
@@ -480,18 +664,30 @@ mod ui {
             dpi,
             false,
         );
+        if let Some(tip) = &advice {
+            draw_text(
+                dc,
+                tip,
+                RECT { left: s(64), top: s(59), right: client.right - s(20), bottom: s(76) },
+                11,
+                600,
+                colors::AMBER,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                dpi,
+                false,
+            );
+        }
 
-        // Navigation Tabs
+        // Navigation Tabs cleanly spaced
         let tabs = [
-            ("1. Jogar & Config", Tab::Play),
-            ("2. Pré-compilar Shaders (%)", Tab::Precompile),
-            ("3. Downloads (AMD/NVIDIA) & Pasta", Tab::Downloads),
+            ("1. Jogar & Config", Tab::Play, s(172)),
+            ("2. Pré-compilar Shaders (%)", Tab::Precompile, s(226)),
+            ("3. Downloads (AMD/NVIDIA) & Pasta", Tab::Downloads, s(266)),
         ];
         let mut tx = s(20);
-        let tab_y = s(68);
+        let tab_y = header_h - s(31);
         let tab_h = s(24);
-        for (label, tab) in tabs {
-            let tw = s(185) + if tab == Tab::Downloads { s(55) } else { s(20) };
+        for (label, tab, tw) in tabs {
             let r = RECT { left: tx, top: tab_y, right: tx + tw, bottom: tab_y + tab_h };
             draw_button(dc, st, r, label, Action::SwitchTab(tab), btn_style(st.tab == tab, false), dpi);
             tx += tw + s(8);
@@ -500,19 +696,33 @@ mod ui {
         // Scrollable Body Area
         let footer_h = s(64);
         let body_top = header_h + s(10);
-        let body_bot = (client.bottom - footer_h).max(body_top + s(80));
+        let body_bot = (client.bottom - footer_h).max(body_top + s(100));
+        st.body_span_h = (body_bot - body_top).max(1);
         // SAFETY: clipping body region inside DC.
         unsafe { IntersectClipRect(dc, 0, body_top, client.right, body_bot) };
 
         match st.tab {
             Tab::Play => paint_play_tab(dc, client, st, body_top, body_bot, dpi),
-            Tab::Precompile => paint_precompile_tab(dc, client, st, body_top, dpi),
-            Tab::Downloads => paint_downloads_tab(dc, client, st, body_top, dpi),
+            Tab::Precompile => paint_precompile_tab(dc, client, st, body_top, body_bot, dpi),
+            Tab::Downloads => paint_downloads_tab(dc, client, st, body_top, body_bot, dpi),
         }
 
-        // Restore full clip before painting the sticky bottom footer bar.
+        // Restore clip before painting main scrollbar and sticky footer bar.
         // SAFETY: resets active GDI clipping region to full memory DC.
         unsafe { SelectClipRgn(dc, std::ptr::null_mut()) };
+        if st.max_scroll > 0 {
+            st.scroll_y = st.scroll_y.clamp(0, st.max_scroll);
+            st.main_track_rect = RECT {
+                left: client.right - s(16),
+                top: body_top + s(2),
+                right: client.right - s(4),
+                bottom: body_bot - s(2),
+            };
+            st.main_thumb_rect = draw_scrollbar(dc, st.main_track_rect, st.scroll_y, st.max_scroll, st.body_span_h, dpi);
+        } else {
+            st.scroll_y = 0;
+        }
+
         let fy = client.bottom - footer_h;
         fill_rect(dc, RECT { left: 0, top: fy, right: client.right, bottom: client.bottom }, colors::HEADER);
         fill_rect(dc, RECT { left: 0, top: fy, right: client.right, bottom: fy + 1 }, colors::BORDER);
@@ -520,7 +730,7 @@ mod ui {
         draw_text(
             dc,
             &st.status_banner,
-            RECT { left: s(20), top: fy + s(12), right: client.right - s(460), bottom: client.bottom - s(10) },
+            RECT { left: s(20), top: fy + s(12), right: client.right - s(464), bottom: client.bottom - s(10) },
             12,
             400,
             colors::AMBER,
@@ -530,7 +740,7 @@ mod ui {
         );
 
         let pre_btn = RECT {
-            left: client.right - s(446),
+            left: client.right - s(450),
             top: fy + s(14),
             right: client.right - s(266),
             bottom: fy + s(50),
@@ -571,15 +781,16 @@ mod ui {
         dpi: i32,
     ) {
         let s = |v| scale(v, dpi);
-        let pad = s(20);
-        let full_w = (client.right - pad * 2).max(s(400));
+        let pad_l = s(20);
+        let pad_r = s(26);
+        let full_w = (client.right - pad_l - pad_r).max(s(440));
         let mut y = body_top - st.scroll_y;
 
         // Game Path Card
         let game_h = s(76);
         fill_round_card(
             dc,
-            RECT { left: pad, top: y, right: pad + full_w, bottom: y + game_h },
+            RECT { left: pad_l, top: y, right: pad_l + full_w, bottom: y + game_h },
             scale(12, dpi),
             colors::CARD,
             colors::BORDER,
@@ -588,11 +799,11 @@ mod ui {
         draw_text(
             dc,
             "Pasta / Executável do Jogo (game_scarlett_master.exe)",
-            RECT { left: pad + s(14), top: y + s(10), right: pad + full_w - s(290), bottom: y + s(30) },
+            RECT { left: pad_l + s(14), top: y + s(10), right: pad_l + full_w - s(296), bottom: y + s(30) },
             13,
             600,
             colors::PINK,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             dpi,
             false,
         );
@@ -603,7 +814,7 @@ mod ui {
         draw_text(
             dc,
             &path_str,
-            RECT { left: pad + s(14), top: y + s(36), right: pad + full_w - s(290), bottom: y + s(62) },
+            RECT { left: pad_l + s(14), top: y + s(36), right: pad_l + full_w - s(296), bottom: y + s(62) },
             12,
             400,
             colors::TEXT,
@@ -614,7 +825,7 @@ mod ui {
         draw_button(
             dc,
             st,
-            RECT { left: pad + full_w - s(276), top: y + s(20), right: pad + full_w - s(148), bottom: y + s(54) },
+            RECT { left: pad_l + full_w - s(282), top: y + s(20), right: pad_l + full_w - s(150), bottom: y + s(54) },
             "Auto-Detectar",
             Action::AutoDetectGame,
             BtnStyle::Normal,
@@ -623,7 +834,7 @@ mod ui {
         draw_button(
             dc,
             st,
-            RECT { left: pad + full_w - s(140), top: y + s(20), right: pad + full_w - s(14), bottom: y + s(54) },
+            RECT { left: pad_l + full_w - s(142), top: y + s(20), right: pad_l + full_w - s(12), bottom: y + s(54) },
             "Procurar Jogo...",
             Action::PickGame,
             BtnStyle::Normal,
@@ -631,13 +842,119 @@ mod ui {
         );
         y += game_h + s(12);
 
-        // Two balanced option columns
         let col_gap = s(14);
         let col_w = (full_w - col_gap) / 2;
-        let lx = pad;
-        let rx = pad + col_w + col_gap;
+        let lx = pad_l;
+        let rx = pad_l + col_w + col_gap;
+        let lw = col_w - s(28);
+        let rw = col_w - s(28);
 
-        let card_h = s(495);
+        let console = st.cfg.console.clone();
+        let console_items = [
+            ("Auto GPU", Action::SetConsole("auto"), console == "auto"),
+            ("Series S (8GB)", Action::SetConsole("series-s"), console == "series-s"),
+            ("Series X (16GB)", Action::SetConsole("series-x"), console == "series-x"),
+        ];
+        let preset = st.cfg.preset.clone();
+        let preset_items = [
+            ("Equilibrado (Estável)", Action::SetPreset("custom"), preset == "custom"),
+            ("Lite (6GB/16GB)", Action::SetPreset("lite"), preset == "lite"),
+            ("Ultra Perf", Action::SetPreset("ultra"), preset == "ultra"),
+        ];
+        let fps = st.cfg.fps.clone();
+        let fps_items = [
+            ("30 FPS Real", Action::SetFps("30"), fps == "30"),
+            ("45 FPS", Action::SetFps("45"), fps == "45"),
+            ("60 FPS", Action::SetFps("60"), fps == "60"),
+            ("120 FPS", Action::SetFps("120"), fps == "120"),
+            ("Livre", Action::SetFps("1000"), fps == "1000"),
+        ];
+        let res = st.cfg.res.clone();
+        let res_items = [
+            ("1080p->1440p", Action::SetRes("1080to1440"), res == "1080to1440"),
+            ("1440p Nativo", Action::SetRes("1440"), res == "1440"),
+            ("4K (2160p)", Action::SetRes("4k"), res == "4k"),
+        ];
+        let face_fix = st.cfg.face_fix;
+        let face_items = [
+            ("Face Fix ATIVO", Action::ToggleFaceFix, face_fix),
+            ("Ignorar (Rápido)", Action::ToggleFaceFix, !face_fix),
+        ];
+        let full = st.cfg.fullscreen;
+        let mnk = st.cfg.mnk;
+        let hdr = st.cfg.hdr.clone();
+        let prompts = st.cfg.prompts.clone();
+        let screen_items = [
+            ("Tela Cheia", Action::ToggleFullscreen, full),
+            ("Teclado/Mouse", Action::ToggleMnk, mnk),
+            ("HDR Auto", Action::SetHdr(""), hdr.is_empty()),
+            ("HDR On", Action::SetHdr("1"), hdr == "1"),
+            ("Botão PS", Action::SetPrompts("ps"), prompts == "ps"),
+            ("Xbox", Action::SetPrompts("xbox"), prompts == "xbox"),
+        ];
+
+        let dlss = st.cfg.dlss.clone();
+        let dlss_items = [
+            ("Off", Action::SetDlss("off"), dlss == "off"),
+            ("Quality", Action::SetDlss("quality"), dlss == "quality"),
+            ("Balanced", Action::SetDlss("balanced"), dlss == "balanced"),
+            ("Performance", Action::SetDlss("performance"), dlss == "performance"),
+            ("Ultra Perf", Action::SetDlss("ultra-performance"), dlss == "ultra-performance"),
+            ("DLAA", Action::SetDlss("dlaa"), dlss == "dlaa"),
+        ];
+        let fg = st.cfg.framegen.clone();
+        let fg_items = [
+            ("Off", Action::SetFrameGen("0"), fg == "0"),
+            ("2x", Action::SetFrameGen("2"), fg == "2"),
+            ("3x", Action::SetFrameGen("3"), fg == "3"),
+            ("4x", Action::SetFrameGen("4"), fg == "4"),
+            ("5x", Action::SetFrameGen("5"), fg == "5"),
+            ("6x", Action::SetFrameGen("6"), fg == "6"),
+        ];
+        let fg_type = st.cfg.fg_type.clone();
+        let fg_ready = st.cfg.framegen_ready;
+        let fg_type_items = [
+            ("Auto", Action::SetFgType("auto"), fg_type == "auto"),
+            ("NVIDIA DLSS", Action::SetFgType("dlss"), fg_type == "dlss"),
+            ("AMD FSR 3", Action::SetFgType("fsr"), fg_type == "fsr"),
+            ("FSR 4 (PC)", Action::SetFgType("fsr4"), fg_type == "fsr4"),
+            ("Deixar FG Pronto", Action::ToggleFrameGenReady, fg_ready),
+        ];
+        let rt = st.cfg.rt.clone();
+        let dp = st.cfg.dlss_preset.clone();
+        let rt_items = [
+            ("RT Off", Action::SetRt("off"), rt == "off"),
+            ("RT Soft", Action::SetRt("software"), rt == "software"),
+            ("RT HW", Action::SetRt("hardware"), rt == "hardware"),
+            ("DLSS Auto", Action::SetDlssPreset(""), dp.is_empty()),
+            ("K", Action::SetDlssPreset("k"), dp == "k"),
+            ("M", Action::SetDlssPreset("m"), dp == "m"),
+        ];
+        let tq = st.cfg.texture_quality.clone();
+        let amb = st.cfg.ambient.clone();
+        let shp = st.cfg.sharpen.clone();
+        let extra_items = [
+            ("Text. Full", Action::SetTexQuality(""), tq.is_empty()),
+            ("Half", Action::SetTexQuality("half"), tq == "half"),
+            ("Low", Action::SetTexQuality("low"), tq == "low"),
+            ("Luz 0.8", Action::SetAmbient(""), amb.is_empty()),
+            ("Luz Off", Action::SetAmbient("0"), amb == "0"),
+            ("Sharpen Off", Action::SetSharpen(""), shp.is_empty()),
+            ("Sharpen 0.5", Action::SetSharpen("0.5"), shp == "0.5"),
+        ];
+
+        let left_h = measure_chips_rows(
+            lw,
+            &[&console_items, &preset_items, &fps_items, &res_items, &face_items, &screen_items],
+            dpi,
+        );
+        let right_h = measure_chips_rows(
+            rw,
+            &[&dlss_items, &fg_items, &fg_type_items, &rt_items, &extra_items],
+            dpi,
+        );
+        let card_h = left_h.max(right_h);
+
         fill_round_card(
             dc,
             RECT { left: lx, top: y, right: lx + col_w, bottom: y + card_h },
@@ -655,9 +972,7 @@ mod ui {
             1,
         );
 
-        // Left Column: Estabilidade, FPS & Console
         let mut ly = y + s(14);
-        let lw = col_w - s(28);
         draw_text(
             dc,
             "Desempenho, 30 FPS Estável & Correções",
@@ -670,58 +985,14 @@ mod ui {
             false,
         );
         ly += s(28);
+        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Perfil de Console (VRAM)", &console_items, dpi);
+        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Modo de Desempenho", &preset_items, dpi);
+        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Limite de FPS (Timer de Alta Precisão)", &fps_items, dpi);
+        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Resolução de Saída", &res_items, dpi);
+        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Correção de Rostos & Bonecos (Sem Pixel)", &face_items, dpi);
+        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Tela, HDR & Controles", &screen_items, dpi);
 
-        let console = st.cfg.console.clone();
-        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Perfil de Console (VRAM)", &[
-            ("Auto GPU", Action::SetConsole("auto"), console == "auto"),
-            ("Series S (8GB)", Action::SetConsole("series-s"), console == "series-s"),
-            ("Series X (16GB)", Action::SetConsole("series-x"), console == "series-x"),
-        ], dpi);
-
-        let preset = st.cfg.preset.clone();
-        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Modo de Desempenho", &[
-            ("Equilibrado (Estável)", Action::SetPreset("custom"), preset == "custom"),
-            ("Ultra Performance", Action::SetPreset("ultra"), preset == "ultra"),
-        ], dpi);
-
-        let fps = st.cfg.fps.clone();
-        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Limite de FPS (Timer de Alta Precisão)", &[
-            ("30 FPS Real", Action::SetFps("30"), fps == "30"),
-            ("45 FPS", Action::SetFps("45"), fps == "45"),
-            ("60 FPS", Action::SetFps("60"), fps == "60"),
-            ("120 FPS", Action::SetFps("120"), fps == "120"),
-            ("Livre", Action::SetFps("1000"), fps == "1000"),
-        ], dpi);
-
-        let res = st.cfg.res.clone();
-        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Resolução de Saída", &[
-            ("1080p->1440p", Action::SetRes("1080to1440"), res == "1080to1440"),
-            ("1440p Nativo", Action::SetRes("1440"), res == "1440"),
-            ("4K (2160p)", Action::SetRes("4k"), res == "4k"),
-        ], dpi);
-
-        let face_fix = st.cfg.face_fix;
-        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Correção de Rostos & Bonecos (Sem Pixel)", &[
-            ("Face Fix ATIVO", Action::ToggleFaceFix, face_fix),
-            ("Ignorar (Rápido)", Action::ToggleFaceFix, !face_fix),
-        ], dpi);
-
-        let full = st.cfg.fullscreen;
-        let mnk = st.cfg.mnk;
-        let hdr = st.cfg.hdr.clone();
-        let prompts = st.cfg.prompts.clone();
-        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Tela, HDR & Controles", &[
-            ("Tela Cheia", Action::ToggleFullscreen, full),
-            ("Teclado/Mouse", Action::ToggleMnk, mnk),
-            ("HDR Auto", Action::SetHdr(""), hdr.is_empty()),
-            ("HDR On", Action::SetHdr("1"), hdr == "1"),
-            ("Botão PS", Action::SetPrompts("ps"), prompts == "ps"),
-            ("Xbox", Action::SetPrompts("xbox"), prompts == "xbox"),
-        ], dpi);
-
-        // Right Column: NVIDIA DLSS, AMD FSR, Frame Gen & Extras
         let mut ry = y + s(14);
-        let rw = col_w - s(28);
         draw_text(
             dc,
             "NVIDIA DLSS · AMD FSR · Frame Generation",
@@ -734,61 +1005,13 @@ mod ui {
             false,
         );
         ry += s(28);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Upscaler (DLSS / Qualidade Interna)", &dlss_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Frame Generation (Multiplicador)", &fg_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Motor Frame Gen (NVIDIA / AMD)", &fg_type_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Ray Tracing & Preset DLSS", &rt_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Qualidade, Iluminação Indireta & Nitidez", &extra_items, dpi);
 
-        let dlss = st.cfg.dlss.clone();
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Upscaler (DLSS / Qualidade Interna)", &[
-            ("Off", Action::SetDlss("off"), dlss == "off"),
-            ("Quality", Action::SetDlss("quality"), dlss == "quality"),
-            ("Balanced", Action::SetDlss("balanced"), dlss == "balanced"),
-            ("Performance", Action::SetDlss("performance"), dlss == "performance"),
-            ("Ultra Perf", Action::SetDlss("ultra-performance"), dlss == "ultra-performance"),
-            ("DLAA", Action::SetDlss("dlaa"), dlss == "dlaa"),
-        ], dpi);
-
-        let fg = st.cfg.framegen.clone();
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Frame Generation (Multiplicador)", &[
-            ("Off", Action::SetFrameGen("0"), fg == "0"),
-            ("2x", Action::SetFrameGen("2"), fg == "2"),
-            ("3x", Action::SetFrameGen("3"), fg == "3"),
-            ("4x", Action::SetFrameGen("4"), fg == "4"),
-            ("5x", Action::SetFrameGen("5"), fg == "5"),
-            ("6x", Action::SetFrameGen("6"), fg == "6"),
-        ], dpi);
-
-        let fg_type = st.cfg.fg_type.clone();
-        let fg_ready = st.cfg.framegen_ready;
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Motor Frame Gen (NVIDIA / AMD)", &[
-            ("Auto", Action::SetFgType("auto"), fg_type == "auto"),
-            ("NVIDIA DLSS", Action::SetFgType("dlss"), fg_type == "dlss"),
-            ("AMD FSR 3", Action::SetFgType("fsr"), fg_type == "fsr"),
-            ("FSR 4 (PC)", Action::SetFgType("fsr4"), fg_type == "fsr4"),
-            ("Deixar FG Pronto", Action::ToggleFrameGenReady, fg_ready),
-        ], dpi);
-
-        let rt = st.cfg.rt.clone();
-        let dp = st.cfg.dlss_preset.clone();
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Ray Tracing & Preset DLSS", &[
-            ("RT Off", Action::SetRt("off"), rt == "off"),
-            ("RT Soft", Action::SetRt("software"), rt == "software"),
-            ("RT HW", Action::SetRt("hardware"), rt == "hardware"),
-            ("DLSS Auto", Action::SetDlssPreset(""), dp.is_empty()),
-            ("K", Action::SetDlssPreset("k"), dp == "k"),
-            ("M", Action::SetDlssPreset("m"), dp == "m"),
-        ], dpi);
-
-        let tq = st.cfg.texture_quality.clone();
-        let amb = st.cfg.ambient.clone();
-        let shp = st.cfg.sharpen.clone();
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Qualidade, Iluminação Indireta & Nitidez", &[
-            ("Text. Full", Action::SetTexQuality(""), tq.is_empty()),
-            ("Half", Action::SetTexQuality("half"), tq == "half"),
-            ("Luz 0.8", Action::SetAmbient(""), amb.is_empty()),
-            ("Luz Off", Action::SetAmbient("0"), amb == "0"),
-            ("Sharpen Off", Action::SetSharpen(""), shp.is_empty()),
-            ("Sharpen 0.5", Action::SetSharpen("0.5"), shp == "0.5"),
-        ], dpi);
-
-        let content_end = (ly.max(ry) + st.scroll_y) - body_top + s(24);
+        let content_end = (ly.max(ry).max(y + card_h) + st.scroll_y) - body_top + s(16);
         st.max_scroll = (content_end - (body_bot - body_top)).max(0);
     }
 
@@ -797,18 +1020,20 @@ mod ui {
         client: RECT,
         st: &mut AppState,
         body_top: i32,
+        body_bot: i32,
         dpi: i32,
     ) {
         let s = |v| scale(v, dpi);
-        let pad = s(20);
-        let full_w = (client.right - pad * 2).max(s(400));
+        let pad_l = s(20);
+        let pad_r = s(26);
+        let full_w = (client.right - pad_l - pad_r).max(s(440));
         let mut y = body_top;
 
         // Top Progress Card
-        let prog_h = s(215);
+        let prog_h = s(218);
         fill_round_card(
             dc,
-            RECT { left: pad, top: y, right: pad + full_w, bottom: y + prog_h },
+            RECT { left: pad_l, top: y, right: pad_l + full_w, bottom: y + prog_h },
             scale(14, dpi),
             colors::CARD,
             colors::BORDER_GLOW,
@@ -818,7 +1043,7 @@ mod ui {
         draw_text(
             dc,
             &st.precompile.stage_label,
-            RECT { left: pad + s(18), top: y + s(14), right: pad + full_w - s(120), bottom: y + s(40) },
+            RECT { left: pad_l + s(18), top: y + s(14), right: pad_l + full_w - s(130), bottom: y + s(40) },
             16,
             700,
             colors::TEXT,
@@ -830,7 +1055,7 @@ mod ui {
         draw_text(
             dc,
             &pct_str,
-            RECT { left: pad + full_w - s(130), top: y + s(10), right: pad + full_w - s(18), bottom: y + s(44) },
+            RECT { left: pad_l + full_w - s(130), top: y + s(10), right: pad_l + full_w - s(18), bottom: y + s(44) },
             22,
             700,
             colors::PINK,
@@ -841,7 +1066,7 @@ mod ui {
 
         draw_progress_bar(
             dc,
-            RECT { left: pad + s(18), top: y + s(50), right: pad + full_w - s(18), bottom: y + s(72) },
+            RECT { left: pad_l + s(18), top: y + s(50), right: pad_l + full_w - s(18), bottom: y + s(72) },
             st.precompile.overall_pct,
             dpi,
         );
@@ -849,7 +1074,7 @@ mod ui {
         draw_text(
             dc,
             &st.precompile.detail_label,
-            RECT { left: pad + s(18), top: y + s(80), right: pad + full_w - s(18), bottom: y + s(102) },
+            RECT { left: pad_l + s(18), top: y + s(80), right: pad_l + full_w - s(18), bottom: y + s(102) },
             13,
             500,
             colors::LILAC,
@@ -871,7 +1096,7 @@ mod ui {
         draw_text(
             dc,
             &metrics,
-            RECT { left: pad + s(18), top: y + s(106), right: pad + full_w - s(18), bottom: y + s(126) },
+            RECT { left: pad_l + s(18), top: y + s(106), right: pad_l + full_w - s(18), bottom: y + s(126) },
             12,
             400,
             colors::MUTED,
@@ -888,18 +1113,21 @@ mod ui {
         draw_button(
             dc,
             st,
-            RECT { left: pad + s(18), top: y + s(134), right: pad + s(430), bottom: y + s(162) },
+            RECT { left: pad_l + s(18), top: y + s(134), right: pad_l + s(460), bottom: y + s(162) },
             auto_lbl,
             Action::ToggleAutoLaunch,
             btn_style(st.cfg.auto_launch_after_precompile, false),
             dpi,
         );
 
+        let left_btn_w = if st.precompile.active { s(260) } else { s(325) };
+        let open_x = pad_l + s(18) + left_btn_w + s(12);
+        let open_w = s(272);
         if st.precompile.active {
             draw_button(
                 dc,
                 st,
-                RECT { left: pad + s(18), top: y + s(170), right: pad + s(270), bottom: y + s(202) },
+                RECT { left: pad_l + s(18), top: y + s(170), right: pad_l + s(18) + left_btn_w, bottom: y + s(202) },
                 "Cancelar Pré-compilação",
                 Action::CancelPrecompile,
                 BtnStyle::Normal,
@@ -909,7 +1137,7 @@ mod ui {
             draw_button(
                 dc,
                 st,
-                RECT { left: pad + s(18), top: y + s(170), right: pad + s(320), bottom: y + s(202) },
+                RECT { left: pad_l + s(18), top: y + s(170), right: pad_l + s(18) + left_btn_w, bottom: y + s(202) },
                 "Iniciar Pré-compilação em Segundo Plano",
                 Action::StartPrecompile,
                 BtnStyle::Primary,
@@ -919,8 +1147,13 @@ mod ui {
         draw_button(
             dc,
             st,
-            RECT { left: pad + s(332), top: y + s(170), right: pad + s(530), bottom: y + s(202) },
-            "Abrir Pasta %LOCALAPPDATA%\\Rafx",
+            RECT {
+                left: open_x,
+                top: y + s(170),
+                right: (open_x + open_w).min(pad_l + full_w - s(14)),
+                bottom: y + s(202),
+            },
+            "Abrir %LOCALAPPDATA%\\Rafx",
             Action::OpenRafxFolder,
             BtnStyle::Normal,
             dpi,
@@ -928,43 +1161,16 @@ mod ui {
 
         y += prog_h + s(12);
 
-        // Live Log Card
-        let log_h = s(310);
-        fill_round_card(
+        // Live Log Card stretches cleanly to fill remaining height with independent scroll
+        let log_h = (body_bot - y - s(10)).max(s(200));
+        paint_log_card(
             dc,
-            RECT { left: pad, top: y, right: pad + full_w, bottom: y + log_h },
-            scale(12, dpi),
-            colors::CARD_ALT,
-            colors::BORDER,
-            1,
-        );
-        draw_text(
-            dc,
-            "Log da Pré-compilação em Segundo Plano (Salvo em %LOCALAPPDATA%\\Rafx)",
-            RECT { left: pad + s(14), top: y + s(8), right: pad + full_w - s(14), bottom: y + s(28) },
-            12,
-            600,
+            st,
+            RECT { left: pad_l, top: y, right: pad_l + full_w, bottom: y + log_h },
+            "Log da Pré-compilação em Segundo Plano (Use roda do mouse ou barra à direita)",
             colors::MINT,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             dpi,
-            false,
         );
-        let visible = st.logs.iter().rev().take(14).collect::<Vec<_>>();
-        let mut ly = y + s(34);
-        for line in visible.into_iter().rev() {
-            draw_text(
-                dc,
-                line,
-                RECT { left: pad + s(14), top: ly, right: pad + full_w - s(14), bottom: ly + s(18) },
-                11,
-                400,
-                colors::LABEL,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                dpi,
-                true,
-            );
-            ly += s(19);
-        }
         st.max_scroll = 0;
     }
 
@@ -973,14 +1179,16 @@ mod ui {
         client: RECT,
         st: &mut AppState,
         body_top: i32,
+        body_bot: i32,
         dpi: i32,
     ) {
         let s = |v| scale(v, dpi);
-        let pad = s(20);
-        let full_w = (client.right - pad * 2).max(s(400));
+        let pad_l = s(20);
+        let pad_r = s(26);
+        let full_w = (client.right - pad_l - pad_r).max(s(440));
         let gap = s(12);
         let half_w = (full_w - gap) / 2;
-        let mut y = body_top;
+        let mut y = body_top - st.scroll_y;
 
         let cards = [
             (
@@ -999,7 +1207,7 @@ mod ui {
             ),
             (
                 "AMD FidelityFX FSR 3",
-                "Ativa Frame Generation 2x via AMD FSR 3 em placas AMD ou RTX 20/30 (~30 MB).",
+                "Arquivos FidelityFX SDK (para Frame Gen em RTX 20/30; em Radeon use FidelityFX do jogo).",
                 st.sdks.fsr_installed,
                 "get-fsr",
                 "AMD FSR 3 SDK",
@@ -1018,7 +1226,7 @@ mod ui {
         ];
 
         for (i, (title, desc, installed, cmd, label)) in cards.into_iter().enumerate() {
-            let cx = pad + (i as i32 % 2) * (half_w + gap);
+            let cx = pad_l + (i as i32 % 2) * (half_w + gap);
             let cy = y + (i as i32 / 2) * s(112);
             let card = RECT { left: cx, top: cy, right: cx + half_w, bottom: cy + s(100) };
             fill_round_card(dc, card, scale(12, dpi), colors::CARD, colors::BORDER, 1);
@@ -1029,7 +1237,7 @@ mod ui {
                 14,
                 700,
                 colors::TEXT,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
                 dpi,
                 false,
             );
@@ -1065,7 +1273,7 @@ mod ui {
             draw_button(
                 dc,
                 st,
-                RECT { left: cx + s(14), top: cy + s(60), right: cx + s(190), bottom: cy + s(90) },
+                RECT { left: cx + s(14), top: cy + s(60), right: cx + s(204), bottom: cy + s(90) },
                 btn_lbl,
                 Action::DownloadSdk { label, cmd },
                 btn_style(false, !installed),
@@ -1076,10 +1284,10 @@ mod ui {
         y += s(232);
 
         // Cache & %LOCALAPPDATA%\Rafx Card
-        let cache_h = s(130);
+        let cache_h = s(126);
         fill_round_card(
             dc,
-            RECT { left: pad, top: y, right: pad + full_w, bottom: y + cache_h },
+            RECT { left: pad_l, top: y, right: pad_l + full_w, bottom: y + cache_h },
             scale(12, dpi),
             colors::CARD_ALT,
             colors::BORDER_GLOW,
@@ -1089,7 +1297,7 @@ mod ui {
         draw_text(
             dc,
             &folder_line,
-            RECT { left: pad + s(14), top: y + s(12), right: pad + full_w - s(14), bottom: y + s(34) },
+            RECT { left: pad_l + s(14), top: y + s(12), right: pad_l + full_w - s(14), bottom: y + s(34) },
             13,
             700,
             colors::LILAC,
@@ -1109,7 +1317,7 @@ mod ui {
         draw_text(
             dc,
             &sizes,
-            RECT { left: pad + s(14), top: y + s(40), right: pad + full_w - s(14), bottom: y + s(62) },
+            RECT { left: pad_l + s(14), top: y + s(40), right: pad_l + full_w - s(14), bottom: y + s(62) },
             12,
             400,
             colors::TEXT,
@@ -1120,8 +1328,8 @@ mod ui {
         draw_button(
             dc,
             st,
-            RECT { left: pad + s(14), top: y + s(76), right: pad + s(210), bottom: y + s(110) },
-            "Abrir Pasta %LOCALAPPDATA%\\Rafx",
+            RECT { left: pad_l + s(14), top: y + s(74), right: pad_l + s(274), bottom: y + s(108) },
+            "Abrir %LOCALAPPDATA%\\Rafx",
             Action::OpenRafxFolder,
             BtnStyle::Normal,
             dpi,
@@ -1129,7 +1337,7 @@ mod ui {
         draw_button(
             dc,
             st,
-            RECT { left: pad + s(222), top: y + s(76), right: pad + s(430), bottom: y + s(110) },
+            RECT { left: pad_l + s(286), top: y + s(74), right: pad_l + s(506), bottom: y + s(108) },
             "Limpar Shaders / Pipelines",
             Action::ClearShaders,
             BtnStyle::Normal,
@@ -1138,7 +1346,7 @@ mod ui {
         draw_button(
             dc,
             st,
-            RECT { left: pad + s(442), top: y + s(76), right: pad + s(610), bottom: y + s(110) },
+            RECT { left: pad_l + s(518), top: y + s(74), right: pad_l + s(684), bottom: y + s(108) },
             "Atualizar Status",
             Action::RefreshStatus,
             BtnStyle::Normal,
@@ -1146,43 +1354,32 @@ mod ui {
         );
 
         let dl_y = y + cache_h + s(12);
-        let dl_h = s(170);
-        fill_round_card(
+        let dl_h = ((body_bot - dl_y - s(10)).max(s(175))).min(s(320));
+        paint_log_card(
             dc,
-            RECT { left: pad, top: dl_y, right: pad + full_w, bottom: dl_y + dl_h },
-            scale(12, dpi),
-            colors::CARD,
-            colors::BORDER,
-            1,
-        );
-        draw_text(
-            dc,
-            "Atividade & Logs Recentes (Downloads / Ações)",
-            RECT { left: pad + s(14), top: dl_y + s(8), right: pad + full_w - s(14), bottom: dl_y + s(28) },
-            12,
-            600,
+            st,
+            RECT { left: pad_l, top: dl_y, right: pad_l + full_w, bottom: dl_y + dl_h },
+            "Atividade & Logs Recentes (Use roda do mouse ou barra à direita)",
             colors::PINK,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             dpi,
-            false,
         );
-        let visible = st.logs.iter().rev().take(6).collect::<Vec<_>>();
-        let mut ly = dl_y + s(32);
-        for line in visible.into_iter().rev() {
-            draw_text(
-                dc,
-                line,
-                RECT { left: pad + s(14), top: ly, right: pad + full_w - s(14), bottom: ly + s(18) },
-                11,
-                400,
-                colors::LABEL,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                dpi,
-                true,
-            );
-            ly += s(20);
-        }
-        st.max_scroll = 0;
+
+        let content_end = (dl_y + dl_h + st.scroll_y) - body_top + s(12);
+        st.max_scroll = (content_end - (body_bot - body_top)).max(0);
+    }
+
+    fn scroll_drag(track: RECT, thumb: RECT, mouse_y: i32, start_y: i32, start_scroll: i32, max_scroll: i32) -> i32 {
+        let travel = ((track.bottom - track.top) - (thumb.bottom - thumb.top)).max(1);
+        let dy = mouse_y - start_y;
+        let delta = ((dy as i64 * max_scroll as i64) / travel as i64) as i32;
+        (start_scroll + delta).clamp(0, max_scroll)
+    }
+
+    fn jump_track(track: RECT, mouse_y: i32, visible: i32, max_scroll: i32) -> i32 {
+        let th = (track.bottom - track.top).max(1);
+        let ratio = ((mouse_y - track.top) as f32 / th as f32).clamp(0.0, 1.0);
+        let target = (ratio * (max_scroll + visible) as f32) as i32 - visible / 2;
+        target.clamp(0, max_scroll)
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -1197,6 +1394,14 @@ mod ui {
         };
         match msg {
             WM_ERASEBKGND => return 1,
+            WM_GETMINMAXINFO => {
+                let dpi = dpi_of(hwnd);
+                // SAFETY: `lparam` points to Windows-owned `MINMAXINFO` struct during `WM_GETMINMAXINFO`.
+                let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+                info.ptMinTrackSize.x = scale(MIN_WINDOW_W, dpi);
+                info.ptMinTrackSize.y = scale(MIN_WINDOW_H, dpi);
+                return 0;
+            }
             WM_SIZE => {
                 // SAFETY: invalidates entire client area on resize for crisp redraw.
                 unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
@@ -1215,11 +1420,90 @@ mod ui {
                 unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 return 0;
             }
+            WM_LBUTTONDOWN => {
+                let p = pt();
+                let mut started = false;
+                let mut repaint = false;
+                {
+                    let mut guard = lock_state();
+                    if let Some(st) = guard.as_mut() {
+                        if let Some(thumb) = st.log_thumb_rect
+                            && rect_contains(thumb, p)
+                        {
+                            st.dragging = Some((DragBar::LogScroll, p.y, st.log_scroll));
+                            st.log_auto_follow = false;
+                            st.suppress_click = true;
+                            started = true;
+                        } else if st.log_max_scroll > 0 && rect_contains(st.log_track_rect, p) {
+                            st.log_auto_follow = false;
+                            st.log_scroll = jump_track(st.log_track_rect, p.y, st.log_visible_rows, st.log_max_scroll);
+                            st.log_auto_follow = st.log_scroll >= st.log_max_scroll;
+                            st.suppress_click = true;
+                            repaint = true;
+                        } else if let Some(thumb) = st.main_thumb_rect
+                            && rect_contains(thumb, p)
+                        {
+                            st.dragging = Some((DragBar::MainScroll, p.y, st.scroll_y));
+                            st.suppress_click = true;
+                            started = true;
+                        } else if st.max_scroll > 0 && rect_contains(st.main_track_rect, p) {
+                            st.scroll_y = jump_track(st.main_track_rect, p.y, st.body_span_h, st.max_scroll);
+                            st.suppress_click = true;
+                            repaint = true;
+                        }
+                    }
+                }
+                if started {
+                    // SAFETY: captures mouse until thumb drag releases.
+                    unsafe { SetCapture(hwnd) };
+                }
+                if repaint {
+                    // SAFETY: repaints updated track jump cleanly.
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+                }
+                return 0;
+            }
             WM_MOUSEMOVE => {
                 let p = pt();
                 let changed = {
                     let mut guard = lock_state();
                     guard.as_mut().is_some_and(|st| {
+                        if let Some((bar, start_y, start_scroll)) = st.dragging {
+                            match bar {
+                                DragBar::LogScroll => {
+                                    if let Some(thumb) = st.log_thumb_rect {
+                                        let next = scroll_drag(
+                                            st.log_track_rect,
+                                            thumb,
+                                            p.y,
+                                            start_y,
+                                            start_scroll,
+                                            st.log_max_scroll,
+                                        );
+                                        let diff = next != st.log_scroll;
+                                        st.log_scroll = next;
+                                        st.log_auto_follow = next >= st.log_max_scroll;
+                                        return diff;
+                                    }
+                                }
+                                DragBar::MainScroll => {
+                                    if let Some(thumb) = st.main_thumb_rect {
+                                        let next = scroll_drag(
+                                            st.main_track_rect,
+                                            thumb,
+                                            p.y,
+                                            start_y,
+                                            start_scroll,
+                                            st.max_scroll,
+                                        );
+                                        let diff = next != st.scroll_y;
+                                        st.scroll_y = next;
+                                        return diff;
+                                    }
+                                }
+                            }
+                            return false;
+                        }
                         let next = st.hits.iter().position(|h| rect_contains(h.rect, p));
                         let diff = st.hover != next;
                         st.hover = next;
@@ -1227,19 +1511,34 @@ mod ui {
                     })
                 };
                 if changed {
-                    // SAFETY: updates hover button feedback cleanly.
+                    // SAFETY: updates hover/drag feedback cleanly.
                     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 }
                 return 0;
             }
             WM_LBUTTONUP => {
                 let p = pt();
-                let action = {
-                    let guard = lock_state();
-                    guard.as_ref().and_then(|st| {
-                        st.hits.iter().find(|h| rect_contains(h.rect, p)).map(|h| h.action.clone())
-                    })
+                let (was_drag, action) = {
+                    let mut guard = lock_state();
+                    if let Some(st) = guard.as_mut() {
+                        let drag = st.dragging.take().is_some();
+                        let skip = st.suppress_click;
+                        st.suppress_click = false;
+                        if drag || skip {
+                            (drag, None)
+                        } else {
+                            let act = st.hits.iter().find(|h| rect_contains(h.rect, p)).map(|h| h.action.clone());
+                            (false, act)
+                        }
+                    } else {
+                        (false, None)
+                    }
                 };
+                if was_drag {
+                    // SAFETY: balances earlier `SetCapture`.
+                    unsafe { ReleaseCapture() };
+                    return 0;
+                }
                 if let Some(act) = action {
                     let mut guard = lock_state();
                     if let Some(st) = guard.as_mut() {
@@ -1252,17 +1551,31 @@ mod ui {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam >> 16) as u16) as i16 as i32;
+                let mut client_pt = pt();
+                // SAFETY: `WM_MOUSEWHEEL` delivers screen coordinates; convert to window client space.
+                unsafe { ScreenToClient(hwnd, &mut client_pt) };
                 let changed = {
                     let mut guard = lock_state();
                     guard.as_mut().is_some_and(|st| {
-                        let prev = st.scroll_y;
-                        let step = (delta / 120) * 32;
-                        st.scroll_y = (st.scroll_y - step).clamp(0, st.max_scroll);
-                        st.scroll_y != prev
+                        if st.log_max_scroll > 0 && rect_contains(st.log_rect, client_pt) {
+                            let prev = st.log_scroll;
+                            let lines_step = (delta * 3) / 120;
+                            let step = if lines_step == 0 { delta.signum() * 3 } else { lines_step };
+                            st.log_scroll = (st.log_scroll - step).clamp(0, st.log_max_scroll);
+                            st.log_auto_follow = st.log_scroll >= st.log_max_scroll;
+                            st.log_scroll != prev
+                        } else if st.max_scroll > 0 {
+                            let prev = st.scroll_y;
+                            let step = (delta / 120) * 36;
+                            st.scroll_y = (st.scroll_y - step).clamp(0, st.max_scroll);
+                            st.scroll_y != prev
+                        } else {
+                            false
+                        }
                     })
                 };
                 if changed {
-                    // SAFETY: repaints scrolled controls.
+                    // SAFETY: repaints scrolled controls or log viewport cleanly.
                     unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
                 }
                 return 0;

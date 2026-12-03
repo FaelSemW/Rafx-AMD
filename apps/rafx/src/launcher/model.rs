@@ -31,6 +31,51 @@ impl HardwareInfo {
         self.vram_bytes > 0 && self.vram_bytes <= (9000 << 20)
     }
 
+    pub fn is_gtx_legacy(&self) -> bool {
+        let up = self.adapter_name.to_ascii_uppercase();
+        up.contains("GTX 10") || up.contains("GTX 16") || up.contains("TITAN X")
+    }
+
+    pub fn is_amd_gpu(&self) -> bool {
+        let up = self.adapter_name.to_ascii_uppercase();
+        up.contains("AMD") || up.contains("RADEON")
+    }
+
+    pub fn advice(&self) -> Option<String> {
+        let low_ram = self.ram_gb.is_some_and(|g| g <= 16);
+        let ram_note = if low_ram {
+            " · 16 GB RAM: mantenha pagefile automático do Windows ativo"
+        } else {
+            ""
+        };
+        if self.is_gtx_legacy() {
+            return Some(format!(
+                "Aviso: {} não tem Mesh Shaders (mínimo RTX 20 ou RX 6000+){ram_note}",
+                self.adapter_name
+            ));
+        }
+        if self.vram_bytes > 0 && self.vram_mb() < 2048 {
+            return Some(format!(
+                "Vídeo integrado ({} MB VRAM): faltam Mesh Shaders/Barycentrics (pode abrir tela preta/cinza aqui){ram_note}",
+                self.vram_mb()
+            ));
+        }
+        if self.is_amd_gpu() && self.vram_mb() >= 2048 {
+            return Some(format!(
+                "AMD Radeon detectada: use DLSS Off + Frame Gen Off + CAS + Modo Lite/Equilibrado{ram_note}"
+            ));
+        }
+        if self.vram_bytes > 0 && self.vram_mb() <= 6600 {
+            return Some(format!(
+                "GPU 6 GB detectada: recomendamos o Modo Lite (6 GB / 16 GB) + 30 FPS Real{ram_note}"
+            ));
+        }
+        if low_ram {
+            return Some("16 GB RAM detectados: mantenha o arquivo de paginação (pagefile) automático no Windows".to_owned());
+        }
+        None
+    }
+
     pub fn summary(&self) -> String {
         let gpu = if self.adapter_name.is_empty() {
             "GPU Host".to_owned()
@@ -41,7 +86,9 @@ impl HardwareInfo {
             .ram_gb
             .map_or_else(|| "? GB RAM".to_owned(), |g| format!("{g} GB RAM"));
         if self.vram_bytes > 0 {
-            let profile = if self.is_eight_gb() {
+            let profile = if self.vram_mb() <= 6600 {
+                "Recomendado: Modo Lite / Series S"
+            } else if self.is_eight_gb() {
                 "Auto: Series S + 16 MiB Pool"
             } else {
                 "Auto: Series X + 30 FPS Real"
@@ -74,7 +121,7 @@ pub struct LauncherConfig {
     pub game_exe: Option<PathBuf>,
     /// `"auto"` | `"series-s"` | `"series-x"`
     pub console: String,
-    /// `"custom"` | `"ultra"`
+    /// `"custom"` | `"lite"` | `"ultra"`
     pub preset: String,
     /// `"30"` | `"45"` | `"60"` | `"120"` | `"1000"`
     pub fps: String,
@@ -160,7 +207,7 @@ impl LauncherConfig {
             cfg.console = v;
         }
         if let Some(v) = take(&mut map, "RAFX_MENU_PRESET")
-            && matches!(v.as_str(), "custom" | "ultra")
+            && matches!(v.as_str(), "custom" | "lite" | "ultra")
         {
             cfg.preset = v;
         }
@@ -291,6 +338,61 @@ impl LauncherConfig {
             u8::from(self.framegen_ready),
             u8::from(self.auto_launch_after_precompile)
         )
+    }
+
+    pub fn apply_preset(&mut self, preset: &str) {
+        for stale in [
+            "RAFX_VRAM_BUDGET_MB",
+            "RAFX_CARD_ROOM_FOR_TARGETS_MB",
+            "RAFX_TEXTURE_SOFT_MB",
+            "RAFX_TEXTURE_KEEP_PERCENT",
+            "RAFX_TEXTURE_ROOM_PERCENT",
+            "RAFX_CARD_BUFFERS_MB",
+            "RAFX_MEMORY_CARD_MB",
+            "RAFX_MENU_S_RES",
+            "RAFX_MENU_S_OUT",
+        ] {
+            self.extra.remove(stale);
+        }
+        self.preset = preset.to_owned();
+        let keep_off = self.dlss == "off";
+        match preset {
+            "lite" => {
+                self.console = "series-s".to_owned();
+                self.fps = "30".to_owned();
+                self.res = "1080to1440".to_owned();
+                self.dlss = if keep_off { "off" } else { "performance" }.to_owned();
+                self.framegen = "0".to_owned();
+                self.framegen_ready = false;
+                self.rt = "off".to_owned();
+                self.ambient = "0".to_owned();
+                self.texture_quality = "half".to_owned();
+                self.sharpen = "0.5".to_owned();
+                self.face_fix = true;
+            }
+            "ultra" => {
+                self.console = "series-s".to_owned();
+                self.fps = "30".to_owned();
+                self.res = "1080to1440".to_owned();
+                self.dlss = if keep_off { "off" } else { "performance" }.to_owned();
+                self.framegen = "0".to_owned();
+                self.framegen_ready = false;
+                self.rt = "off".to_owned();
+                self.ambient = "0".to_owned();
+                self.texture_quality = "low".to_owned();
+                self.face_fix = true;
+            }
+            _ => {
+                self.console = "auto".to_owned();
+                self.fps = "30".to_owned();
+                self.res = "1440".to_owned();
+                self.dlss = if keep_off { "off" } else { "quality" }.to_owned();
+                self.rt = "off".to_owned();
+                self.ambient.clear();
+                self.texture_quality.clear();
+                self.face_fix = true;
+            }
+        }
     }
 
     pub fn build_play_args(&self, skip_first_start_preload: bool) -> Vec<String> {
@@ -743,5 +845,27 @@ mod tests {
         st.finish(None);
         assert_eq!(st.overall_pct, 100.0);
         assert!(st.finished);
+    }
+
+    #[test]
+    fn apply_preset_lite_clears_stale_memory_and_sets_6gb_profile() {
+        let mut cfg = LauncherConfig::default();
+        cfg.extra.insert("RAFX_VRAM_BUDGET_MB".to_owned(), "6144".to_owned());
+        cfg.framegen = "4".to_owned();
+        cfg.framegen_ready = true;
+        cfg.apply_preset("lite");
+
+        assert_eq!(cfg.preset, "lite");
+        assert_eq!(cfg.console, "series-s");
+        assert_eq!(cfg.framegen, "0");
+        assert!(!cfg.framegen_ready);
+        assert_eq!(cfg.texture_quality, "half");
+        assert!(cfg.face_fix);
+        assert!(!cfg.extra.contains_key("RAFX_VRAM_BUDGET_MB"));
+
+        let saved = cfg.to_settings_text();
+        let reloaded = LauncherConfig::from_files(&saved, "");
+        assert_eq!(reloaded.preset, "lite");
+        assert_eq!(reloaded.texture_quality, "half");
     }
 }

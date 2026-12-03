@@ -867,7 +867,7 @@ const ULTRA: &str = "RAFX_MENU_ULTRA";
 /// F1's PRESETS row (the menu sets the rows of each); `ultra` is ULTRA PERFORMANCE, which
 /// also overrides here. Not saved, an older file's `RAFX_MENU_ULTRA=1` is that preset.
 const PRESET: &str = "RAFX_MENU_PRESET";
-const PRESETS: [&str; 7] = ["custom", "ultra", "low", "medium", "high", "veryhigh", "max"];
+const PRESETS: [&str; 8] = ["custom", "lite", "ultra", "low", "medium", "high", "veryhigh", "max"];
 /// F1's RAY TRACING row: `off`, `software` (`RAFX_BVH_BUILDER=1`) or `hardware`
 /// (`RAFX_HW_RT=1`; the two never run together, crate `rafx-gpu`, hwrt.rs). Not saved,
 /// those two lines of an older file stand.
@@ -889,6 +889,17 @@ const ULTRA_OFF: &[&str] = &[
 const ULTRA_MEMORY: &[(&str, &str)] = &[("RAFX_VRAM_BUDGET_MB", "6144"), ("RAFX_MEMORY_CARD_MB", "1536")];
 /// ... and the passes it leaves out: heat haze only (keeps face relocation active).
 const ULTRA_LEAVE_OUT: &str = "731a39171b568298";
+/// Lite mode (weak-PC profile: 6 GB VRAM + 16 GB RAM): caps pools and render target reserves
+/// tightly so 6 GB cards keep texture uploads flowing while keeping faces fixed.
+const LITE_MEMORY: &[(&str, &str)] = &[
+    ("RAFX_VRAM_BUDGET_MB", "5632"),
+    ("RAFX_CARD_ROOM_FOR_TARGETS_MB", "768"),
+    ("RAFX_TEXTURE_SOFT_MB", "1536"),
+    ("RAFX_TEXTURE_KEEP_PERCENT", "68"),
+    ("RAFX_TEXTURE_ROOM_PERCENT", "78"),
+    ("RAFX_CARD_BUFFERS_MB", "384"),
+    ("RAFX_MEMORY_CARD_MB", "384"),
+];
 
 /// The saved choices a safe start leaves out ([`safe_start`]).
 const SAFE_START_LEAVES_OUT: &[&str] = &[
@@ -1123,23 +1134,23 @@ fn settings_for_hw(
     // F1's ULTRA PERFORMANCE: the cheapest of everything, whatever the other rows say.
     let preset = saved(PRESET).filter(|p| PRESETS.contains(p));
     let ultra = preset.map_or(saved(ULTRA) == Some("1"), |p| p == "ultra");
+    let lite = !ultra && preset == Some("lite");
     let default_series_s = o.series_s || (!o.series_x && hw.is_eight_gb_vram());
-    let series_s = ultra || saved("RAFX_MENU_CONSOLE").map_or(default_series_s, |c| c == "series-s");
+    let series_s = ultra || lite || saved("RAFX_MENU_CONSOLE").map_or(default_series_s, |c| c == "series-s");
     let res = saved("RAFX_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let saved_dlss = saved("RAFX_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
-    let s_res = (if ultra { Some("540") } else { saved("RAFX_MENU_S_RES") })
+    let s_res = (if ultra || lite { Some("540") } else { saved("RAFX_MENU_S_RES") })
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
     // Series S picture above 1920x1080 (needs DLSS, like the sizes above).
     let s_out = saved("RAFX_MENU_S_OUT").filter(|o| series_s && s_output_switches(Some(o)).is_some());
-    if ultra {
-        // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files the start falls
-        // back to the game's own 1280x720 (the other sizes need DLSS). Not 640x360: there the
-        // player's arms turn black and back every few frames (2026-11-30, RTX 5070).
+    if ultra || (lite && saved_dlss != Some("off") && dlss != "off") {
+        // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files (or AMD with DLSS Off)
+        // the start falls back to the game's own internal upscaler.
         dlss = "performance";
     }
     if series_s
@@ -1304,21 +1315,39 @@ fn settings_for_hw(
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
-    if ultra {
-        // Over the rows and `--set`: every pass that costs and can go, goes.
+    if ultra || lite {
+        // Over the rows and `--set`: every expensive optional pass goes, keeping face relocation active.
         for k in ULTRA_OFF {
             s.remove(*k);
         }
         s.insert("RAFX_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
-        // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
-        // (A limit the player saved stays theirs: on a card of 32 GB ULTRA's 6 GB read as
-        // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, codeberg #10.)
-        for (k, v) in ULTRA_MEMORY {
-            // F1 writes AUTO as an empty value, distinct from an unsaved row.
-            if *k == "RAFX_VRAM_BUDGET_MB" && saved(k) == Some("") {
-                continue;
+        if lite {
+            // Lite overrides higher 8 GB caps while honouring explicit AUTO ("") or CLI `--set`.
+            for (k, v) in LITE_MEMORY {
+                if *k == "RAFX_VRAM_BUDGET_MB" && saved(k) == Some("") {
+                    continue;
+                }
+                if o.more.iter().any(|m| m.split_once('=').is_some_and(|(mk, _)| mk.trim() == *k)) {
+                    continue;
+                }
+                s.insert((*k).to_owned(), (*v).to_owned());
             }
-            s.entry((*k).to_owned()).or_insert_with(|| (*v).to_owned());
+            s.entry("RAFX_TEXTURE_QUALITY".to_owned()).or_insert_with(|| "half".to_owned());
+            s.remove("RAFX_FRAMEGEN");
+            s.remove("RAFX_FRAMEGEN_X");
+            s.remove("RAFX_FSR_FRAMEGEN");
+            s.remove("RAFX_FRAMEGEN_ROOM_RESERVE");
+        } else {
+            // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
+            // (A limit the player saved stays theirs: on a card of 32 GB ULTRA's 6 GB read as
+            // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, codeberg #10.)
+            for (k, v) in ULTRA_MEMORY {
+                // F1 writes AUTO as an empty value, distinct from an unsaved row.
+                if *k == "RAFX_VRAM_BUDGET_MB" && saved(k) == Some("") {
+                    continue;
+                }
+                s.entry((*k).to_owned()).or_insert_with(|| (*v).to_owned());
+            }
         }
     }
     // For the menu: what it shows as the current choices.
@@ -3505,5 +3534,29 @@ RAFX_MENU_S_RES=360
         let (s, _) = settings_for_hw(&options(), &[], None, &hw);
         assert!(!s.contains_key("RAFX_PAGE_BUFFERS"));
         assert_eq!(s.get("RAFX_LAZY_PHYSICAL").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn lite_preset_caps_vram_disables_heavy_passes_and_keeps_faces() {
+        let menu = parse_menu("RAFX_MENU_PRESET=lite\nRAFX_MENU_DLSS=off\n");
+        let mut o = options();
+        o.framegen = Some(4);
+        let hw = HardwareProfile {
+            vram_bytes: 6 << 30,
+            ram_gb: Some(16),
+            adapter_name: "GeForce RTX 2060".to_owned(),
+        };
+        let (s, series_s) = settings_for_hw(&o, &menu, None, &hw);
+        assert!(series_s);
+        assert_eq!(s.get("RAFX_MENU_PRESET").map(String::as_str), Some("lite"));
+        assert_eq!(s.get("RAFX_MENU_ULTRA").map(String::as_str), Some("0"));
+        assert_eq!(s.get("RAFX_CARD_ROOM_FOR_TARGETS_MB").map(String::as_str), Some("768"));
+        assert_eq!(s.get("RAFX_VRAM_BUDGET_MB").map(String::as_str), Some("5632"));
+        assert_eq!(s.get("RAFX_TEXTURE_SOFT_MB").map(String::as_str), Some("1536"));
+        assert_eq!(s.get("RAFX_TEXTURE_QUALITY").map(String::as_str), Some("half"));
+        assert_eq!(s.get("RAFX_LEAVE_OUT").map(String::as_str), Some("731a39171b568298"));
+        assert!(!s.contains_key("RAFX_FRAMEGEN"));
+        assert!(!s.contains_key("RAFX_HW_RT"));
+        assert!(!s.contains_key("RAFX_AMBIENT"));
     }
 }
