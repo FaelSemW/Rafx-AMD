@@ -6,6 +6,8 @@
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod launcher;
+#[cfg(windows)]
 mod play;
 #[cfg(windows)]
 mod preload_ui;
@@ -471,10 +473,11 @@ enum Command {
     /// shaders are made again as the game goes, or with `preload`.
     #[cfg(windows)]
     ClearShaders,
-    /// Play: the title with this fork's settings, as a start with no
-    /// command at all does (a double click on the program beside the
-    /// title's `game_scarlett_master.exe`). F1 in the game is the settings
-    /// menu, F3 the stats panel.
+    /// Open the Dark Roxo Cute GUI launcher (default when started with no arguments on Windows).
+    #[cfg(windows)]
+    Launcher,
+    /// Play: start the title directly with this fork's settings (bypassing the GUI launcher).
+    /// F1 in the game is the settings menu, F3 the stats panel.
     #[cfg(windows)]
     Play(play::Play),
     /// Fetch NVIDIA's DLSS and frame generation files from NVIDIA's GitHub
@@ -603,17 +606,22 @@ enum Console {
     SeriesS,
 }
 
-/// The arguments with `play` put first where none or only options follow the
-/// program's name (not for a look at the help or the version), on Windows.
+/// Maps a bare double-click (`rafx`) to `launcher`, `--launcher` to `launcher`,
+/// and option flags without a subcommand (`rafx --set X=1`) to `play`, on Windows.
 fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let first = args.get(1).map(|a| a.to_string_lossy().into_owned());
-    let to_play = match first.as_deref() {
-        None => true,
-        Some("-h" | "--help" | "-V" | "--version") => false,
-        Some(a) => a.starts_with('-'),
-    };
-    if to_play && cfg!(windows) {
-        args.insert(1.min(args.len()), "play".into());
+    match first.as_deref() {
+        None if cfg!(windows) => {
+            args.insert(1.min(args.len()), "launcher".into());
+        }
+        Some("--launcher") if cfg!(windows) => {
+            args[1] = "launcher".into();
+        }
+        Some("-h" | "--help" | "-V" | "--version") | None => {}
+        Some(a) if a.starts_with('-') && cfg!(windows) => {
+            args.insert(1.min(args.len()), "play".into());
+        }
+        Some(_) => {}
     }
     args
 }
@@ -644,6 +652,19 @@ fn main() -> Result<()> {
             low.display()
         );
     }
+    let bare = std::env::args_os().len() == 1;
+    let raw_second = std::env::args_os().nth(1);
+    let wants_launcher = cfg!(windows)
+        && (bare
+            || (std::env::args_os().len() == 2
+                && matches!(raw_second.as_deref().and_then(|s| s.to_str()), Some("launcher" | "--launcher"))));
+    #[cfg(windows)]
+    if wants_launcher {
+        play::hide_console(play::console_is_ours());
+        rafx_core::logging::init("info");
+        launcher::run();
+        return Ok(());
+    }
     #[cfg(windows)]
     match_d3d12_core();
     #[cfg(windows)]
@@ -661,11 +682,9 @@ fn main() -> Result<()> {
             return Ok(());
         }
     }
-    // Started with nothing after its name (a double click): play. Started with
-    // options and no command (`rafx.exe --set X=1` in a shortcut, #324):
+    // Started with options and no command (`rafx.exe --set X=1` in a shortcut, #324):
     // play's options. An error in what was given stays on screen in a console
     // of its own (a shortcut's), which otherwise closed before it could be read.
-    let bare = std::env::args_os().len() == 1;
     let cli = match Cli::try_parse_from(with_play(std::env::args_os().collect())) {
         Ok(cli) => cli,
         Err(e) => {
@@ -806,6 +825,12 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),
+        #[cfg(windows)]
+        Command::Launcher => {
+            play::hide_console(play::console_is_ours());
+            launcher::run();
+            Ok(())
+        }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),
         #[cfg(windows)]
@@ -993,7 +1018,8 @@ mod tests {
         let with = |a: &[&str]| -> Vec<String> {
             super::with_play(a.iter().map(Into::into).collect()).iter().map(|a| a.to_string_lossy().into_owned()).collect()
         };
-        assert_eq!(with(&["rafx"]), ["rafx", "play"]);
+        assert_eq!(with(&["rafx"]), ["rafx", "launcher"]);
+        assert_eq!(with(&["rafx", "--launcher"]), ["rafx", "launcher"]);
         assert_eq!(with(&["rafx", "--set", "RAFX_X=1"]), ["rafx", "play", "--set", "RAFX_X=1"]);
         assert_eq!(with(&["rafx", "play", "--set", "RAFX_X=1"]), ["rafx", "play", "--set", "RAFX_X=1"]);
         assert_eq!(with(&["rafx", "--help"]), ["rafx", "--help"]);

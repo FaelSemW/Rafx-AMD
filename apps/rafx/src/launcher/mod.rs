@@ -1,12 +1,10 @@
-#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
-
-//! Dark Roxo Cute GUI Launcher for the **Rafx** fork.
+//! Dark Roxo Cute GUI Launcher embedded inside `rafx.exe`.
 //! Exposes NVIDIA DLSS, AMD FSR 3/4, Frame Gen, 30 FPS pacing, face fix, 1-click SDK downloads,
 //! %LOCALAPPDATA%\Rafx cache management, and background full-game/shader precompilation (%).
 
-mod model;
-mod theme;
-mod worker;
+pub mod model;
+pub mod theme;
+pub mod worker;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
@@ -1388,7 +1386,6 @@ mod ui {
     }
 }
 
-fn main() {
-    #[cfg(windows)]
+pub fn run() {
     ui::run();
 }

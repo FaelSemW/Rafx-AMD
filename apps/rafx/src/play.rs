@@ -2493,6 +2493,18 @@ pub(crate) fn minimise_console(ours: bool) {
     }
 }
 
+/// Hides the console window owned solely by this start (e.g. Explorer double-click into GUI launcher).
+pub(crate) fn hide_console(ours: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+    if !ours || std::env::var_os("RAFX_SHOW_CONSOLE").is_some_and(|v| v == "1") {
+        return;
+    }
+    if let Some(window) = console_window() {
+        // SAFETY: a window handle just asked for.
+        unsafe { ShowWindow(window, SW_HIDE) };
+    }
+}
+
 /// The console window back on the screen, for an error to be read.
 pub(crate) fn restore_console() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindow};

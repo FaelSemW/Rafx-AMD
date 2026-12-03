@@ -376,6 +376,7 @@ dependencies = [
  "rafx-shader",
  "tempfile",
  "walkdir",
+ "windows",
  "windows-sys",
 ]
 
@@ -445,17 +446,6 @@ dependencies = [
  "windows-core",
  "windows-sys",
  "zlib-rs",
-]
-
-[[package]]
-name = "rafx-launcher"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rafx-core",
- "tempfile",
- "windows",
- "windows-sys",
 ]
 
 [[package]]

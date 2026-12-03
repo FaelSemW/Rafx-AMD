@@ -1,4 +1,4 @@
-//! Dark Roxo Cute palette and high-DPI Win32 GDI drawing primitives for `rafx-launcher`.
+//! Dark Roxo Cute palette and high-DPI Win32 GDI drawing primitives for `rafx` GUI launcher.
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::RECT;

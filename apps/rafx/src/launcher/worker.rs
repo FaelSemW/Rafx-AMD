@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 
-use crate::model::{GAME_EXE, HardwareInfo, LauncherConfig};
+use super::model::{GAME_EXE, HardwareInfo, LauncherConfig};
 
 pub const WM_WORKER_EVENT: u32 = 0x8000 + 42; // WM_APP + 42
 
@@ -63,6 +63,11 @@ pub fn launcher_dir() -> PathBuf {
 }
 
 pub fn rafx_exe() -> Option<PathBuf> {
+    if let Ok(self_exe) = std::env::current_exe()
+        && self_exe.is_file()
+    {
+        return Some(self_exe);
+    }
     let here = launcher_dir();
     let candidates = [
         here.join("rafx.exe"),
@@ -358,7 +363,7 @@ pub fn spawn_full_precompile(
                 hwnd,
                 &tx,
                 WorkerEvent::PrecompileFinished(Some(
-                    "rafx.exe não encontrado ao lado do launcher.".to_owned(),
+                    "Não foi possível localizar o executável rafx.exe.".to_owned(),
                 )),
             );
             return;
@@ -452,7 +457,7 @@ pub fn spawn_rafx_command(
 ) {
     std::thread::spawn(move || {
         let Some(runner) = rafx_exe() else {
-            let msg = Some("rafx.exe não encontrado ao lado do launcher.".to_owned());
+            let msg = Some("Não foi possível localizar o executável rafx.exe.".to_owned());
             if is_game {
                 notify(hwnd, &tx, WorkerEvent::GameFinished(msg));
             } else {
