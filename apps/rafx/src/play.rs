@@ -677,17 +677,30 @@ pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
 }
 
+fn write_mark(mark: &Path) {
+    // The marker records a completed preload. Its presence alone matters.
+    let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+        std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+    });
+    if let Err(e) = written {
+        println!("Could not record the completed preload ({}): {e}", mark.display());
+    }
+}
+
+/// Records `%LOCALAPPDATA%\Rafx\warmed\<hash>` for the running `rafx.exe` after a full preload.
+pub(crate) fn record_warmup_mark() {
+    if let (Ok(home), Ok(program)) = (home(), std::env::current_exe())
+        && let Some(mark) = mark_path(&home, &program)
+    {
+        write_mark(&mark);
+    }
+}
+
 fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
     match done {
         Ok(s) if s.success() => {
             if let Some(mark) = warmup_mark {
-                // The marker records a completed preload. Its presence alone matters.
-                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
-                });
-                if let Err(e) = written {
-                    println!("Could not record the completed preload ({}): {e}", mark.display());
-                }
+                write_mark(mark);
             }
             println!("Shaders preloaded in {minutes:.1} min. Starting the game.");
         }
@@ -933,9 +946,9 @@ fn safe_start() -> bool {
 }
 
 /// The version of the settings file this build writes (`SETTINGS_VERSION_KEY`).
-const SETTINGS_VERSION: u32 = 2;
+pub(crate) const SETTINGS_VERSION: u32 = 2;
 /// A `RAFX_MENU_` name: kept in the file by the menu, never a switch of the run.
-const SETTINGS_VERSION_KEY: &str = "RAFX_MENU_SETTINGS_VERSION";
+pub(crate) const SETTINGS_VERSION_KEY: &str = "RAFX_MENU_SETTINGS_VERSION";
 /// The player's own choices, which the one-time question never offers to remove: the
 /// picture (resolution, DLSS, ray tracing, frame generation, preset, texture quality, the
 /// video memory limit), the look (ambient light rows), controls and the stats panel. Every
@@ -958,6 +971,7 @@ fn players_own(key: &str) -> bool {
         "RAFX_FPS_LINE",
         "RAFX_HUD_SIDE",
         "RAFX_FULLSCREEN",
+        "RAFX_HDR",
         "RAFX_CONTROLS",
         "RAFX_NATIVE_MOUSE",
         "RAFX_VEHICLE_AUTO_CENTER",
@@ -1317,7 +1331,11 @@ fn settings_for_hw(
     }
     if ultra || lite {
         // Over the rows and `--set`: every expensive optional pass goes, keeping face relocation active.
+        // Lite keeps the light-weight indirect light estimate so indoor probes do not render as square blocks.
         for k in ULTRA_OFF {
+            if lite && matches!(*k, "RAFX_AMBIENT" | "RAFX_AMBIENT_AIR") {
+                continue;
+            }
             s.remove(*k);
         }
         s.insert("RAFX_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
@@ -3557,6 +3575,7 @@ RAFX_MENU_S_RES=360
         assert_eq!(s.get("RAFX_LEAVE_OUT").map(String::as_str), Some("731a39171b568298"));
         assert!(!s.contains_key("RAFX_FRAMEGEN"));
         assert!(!s.contains_key("RAFX_HW_RT"));
-        assert!(!s.contains_key("RAFX_AMBIENT"));
+        assert_eq!(s.get("RAFX_AMBIENT").map(String::as_str), Some("0.8"));
+        assert_eq!(s.get("RAFX_AMBIENT_AIR").map(String::as_str), Some("1"));
     }
 }

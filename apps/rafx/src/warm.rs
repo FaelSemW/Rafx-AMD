@@ -507,12 +507,13 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         Command::new(exe)
             .args(["warm", "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(IDLE_PRIORITY_CLASS)
+            .creation_flags(IDLE_PRIORITY_CLASS | CREATE_NO_WINDOW)
             .spawn()
     });
     let Ok(mut process) = spawned else { return (these.len(), None) };

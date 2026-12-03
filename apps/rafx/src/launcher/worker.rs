@@ -295,9 +295,50 @@ pub fn notify(hwnd_raw: usize, tx: &mpsc::Sender<WorkerEvent>, ev: WorkerEvent) 
     let _ = hwnd_raw;
 }
 
+/// Strips ANSI escape sequences (`ESC [ ...`, `ESC ] ...`) and carriage returns from child logs
+/// so Win32 GDI `DrawTextW` never displays raw `[0m` / `[2m` fragments or box glyphs.
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\r' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn spawn_piped(exe: &Path, args: &[String], extra_env: &[(&str, &str)]) -> std::io::Result<Child> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
+        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -327,7 +368,7 @@ fn stream_child(
         let tx = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
-                notify(hwnd, &tx, WorkerEvent::OutputLine(line));
+                notify(hwnd, &tx, WorkerEvent::OutputLine(strip_ansi(&line)));
             }
         })
     });
@@ -335,7 +376,7 @@ fn stream_child(
         let tx = tx.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(err).lines().map_while(Result::ok) {
-                notify(hwnd, &tx, WorkerEvent::OutputLine(line));
+                notify(hwnd, &tx, WorkerEvent::OutputLine(strip_ansi(&line)));
             }
         })
     });
@@ -467,6 +508,7 @@ pub fn spawn_rafx_command(
         };
         let mut cmd = Command::new(&runner);
         cmd.args(&args)
+            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -503,4 +545,18 @@ pub fn spawn_rafx_command(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_ansi;
+
+    #[test]
+    fn strip_ansi_removes_sgr_and_carriage_returns() {
+        assert_eq!(
+            strip_ansi("\x1b[2m2026-12-03\x1b[0m \x1b[32mINFO\x1b[0m shaders\r"),
+            "2026-12-03 INFO shaders"
+        );
+        assert_eq!(strip_ansi("plain text line"), "plain text line");
+    }
 }

@@ -142,14 +142,21 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = Progress { step: 0, done: 0, total: 0, since: None };
     ENDED.store(false, Ordering::Relaxed);
     CHOICE.store(0, Ordering::Relaxed);
-    let child = Command::new(program)
+    let mut child_cmd = Command::new(program);
+    child_cmd
         .arg("preload")
         .arg(folder)
         .arg("--all")
         // Its own lines in this window; the start's log is the title's.
         .env_remove("RAFX_LOG_FILE")
-        .stdout(Stdio::piped())
-        .spawn();
+        .stdout(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        child_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = child_cmd.spawn();
     let mut child = match child {
         Ok(child) => child,
         Err(e) => return Outcome::Finished(Err(e)),
@@ -167,11 +174,17 @@ pub(crate) fn run(program: &Path, folder: &Path) -> Outcome {
     let choice = CHOICE.load(Ordering::Relaxed);
     if choice != 0 && !ENDED.load(Ordering::Relaxed) {
         // The preload makes pipelines in processes of its own: all of them go.
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+        let mut kill = Command::new("taskkill");
+        kill.args(["/PID", &child.id().to_string(), "/T", "/F"])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            kill.creation_flags(CREATE_NO_WINDOW);
+        }
+        let _ = kill.status();
     }
     let status = child.wait();
     if let Some(reader) = reader {

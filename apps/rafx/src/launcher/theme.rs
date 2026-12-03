@@ -1,4 +1,4 @@
-//! Dark Roxo Cute palette and high-DPI Win32 GDI drawing primitives for `rafx` GUI launcher.
+//! Neon purple palette and high-DPI Win32 GDI drawing primitives for `rafx` GUI launcher.
 
 #[cfg(windows)]
 use windows_sys::Win32::Foundation::RECT;
@@ -12,7 +12,7 @@ pub const fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r | (g << 8) | (b << 16)
 }
 
-/// Core dark-purple-cute palette aligned with the in-game F1 menu.
+/// Core neon purple palette aligned with the in-game F1 menu.
 pub mod colors {
     use super::rgb;
 

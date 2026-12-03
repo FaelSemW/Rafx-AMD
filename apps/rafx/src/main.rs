@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
 mod census;
 mod inspect;
 #[cfg(windows)]
@@ -473,7 +475,7 @@ enum Command {
     /// shaders are made again as the game goes, or with `preload`.
     #[cfg(windows)]
     ClearShaders,
-    /// Open the Dark Roxo Cute GUI launcher (default when started with no arguments on Windows).
+    /// Open the GUI launcher (default when started with no arguments on Windows).
     #[cfg(windows)]
     Launcher,
     /// Play: start the title directly with this fork's settings (bypassing the GUI launcher).
@@ -626,7 +628,42 @@ fn with_play(mut args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     args
 }
 
+#[cfg(windows)]
+fn wants_launcher_window() -> bool {
+    let mut args = std::env::args_os();
+    let _exe = args.next();
+    let first = args.next();
+    let second = args.next();
+    second.is_none()
+        && (first.is_none()
+            || matches!(first.as_deref().and_then(|s| s.to_str()), Some("launcher" | "--launcher")))
+}
+
+#[cfg(windows)]
+fn attach_parent_console_if_needed() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: inspects process standard handles and attaches to parent console only when not redirected.
+    unsafe {
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let err = GetStdHandle(STD_ERROR_HANDLE);
+        let redirected = (!out.is_null() && out != INVALID_HANDLE_VALUE)
+            || (!err.is_null() && err != INVALID_HANDLE_VALUE);
+        if !redirected {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    let wants_launcher = wants_launcher_window();
+    #[cfg(windows)]
+    if !wants_launcher {
+        attach_parent_console_if_needed();
+    }
     // Settings, saves and caches kept under the project's earlier name are found under this one.
     // Not for a look at the help or the version (codeberg #171): those moved the old folder.
     let only_looking = std::env::args().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help" | "-V" | "--version" | "help"));
@@ -653,11 +690,6 @@ fn main() -> Result<()> {
         );
     }
     let bare = std::env::args_os().len() == 1;
-    let raw_second = std::env::args_os().nth(1);
-    let wants_launcher = cfg!(windows)
-        && (bare
-            || (std::env::args_os().len() == 2
-                && matches!(raw_second.as_deref().and_then(|s| s.to_str()), Some("launcher" | "--launcher"))));
     #[cfg(windows)]
     if wants_launcher {
         play::hide_console(play::console_is_ours());
@@ -821,7 +853,11 @@ fn main() -> Result<()> {
                 }
             );
             warm::run(jobs, None, false, used, None)?;
-            warm::into_library(jobs)
+            warm::into_library(jobs)?;
+            if !used {
+                play::record_warmup_mark();
+            }
+            Ok(())
         }
         #[cfg(windows)]
         Command::ClearShaders => play::clear_shaders(),

@@ -1,4 +1,4 @@
-//! Dark Roxo Cute GUI Launcher embedded inside `rafx.exe`.
+//! Native GUI Launcher embedded inside `rafx.exe`.
 //! Exposes NVIDIA DLSS, AMD FSR 3/4, Frame Gen, 30 FPS pacing, face fix, 1-click SDK downloads,
 //! %LOCALAPPDATA%\Rafx cache management, and background full-game/shader precompilation (%).
 
@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 
 use model::{HardwareInfo, LauncherConfig, PrecompileState, SdkStatus, Tab, home_dir, inspect_sdks, load_config, save_config};
-use theme::{colors, draw_app_icon, draw_cute_heart, draw_gradient_bar, draw_progress_bar, draw_scrollbar, draw_text, fill_rect, fill_round_card, scale, wide};
+use theme::{colors, draw_app_icon, draw_gradient_bar, draw_progress_bar, draw_scrollbar, draw_text, fill_rect, fill_round_card, scale, wide};
 use worker::{ActiveProcesses, WM_WORKER_EVENT, WorkerEvent, detect_game_exe, launcher_dir, open_folder, pick_game_exe_dialog, probe_hardware, spawn_full_precompile, spawn_rafx_command};
 
 const WINDOW_W: i32 = 1080;
@@ -641,11 +641,10 @@ mod ui {
             dpi,
             false,
         );
-        draw_cute_heart(dc, s(234), s(18), s(3));
         draw_text(
             dc,
-            "Americas | Dark Roxo Cute",
-            RECT { left: s(272), top: s(14), right: client.right - s(20), bottom: s(40) },
+            "Americas · Xbox Series X|S",
+            RECT { left: s(238), top: s(15), right: client.right - s(20), bottom: s(40) },
             11,
             600,
             colors::PINK,

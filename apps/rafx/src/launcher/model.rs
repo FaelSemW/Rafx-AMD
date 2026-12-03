@@ -33,7 +33,8 @@ impl HardwareInfo {
 
     pub fn is_gtx_legacy(&self) -> bool {
         let up = self.adapter_name.to_ascii_uppercase();
-        up.contains("GTX 10") || up.contains("GTX 16") || up.contains("TITAN X")
+        // Turing GTX 16 (TU116/TU117) supports D3D12 Mesh Shaders; only Pascal/older lack them.
+        up.contains("GTX 10") || up.contains("GTX 9") || up.contains("GTX 7") || up.contains("TITAN X")
     }
 
     pub fn is_amd_gpu(&self) -> bool {
@@ -201,6 +202,7 @@ impl LauncherConfig {
         let take = |map: &mut BTreeMap<String, String>, key: &str| map.remove(key);
 
         let _ = take(&mut map, "RAFX_MENU_ULTRA");
+        let _ = take(&mut map, crate::play::SETTINGS_VERSION_KEY);
         if let Some(v) = take(&mut map, "RAFX_MENU_CONSOLE")
             && matches!(v.as_str(), "series-s" | "series-x")
         {
@@ -310,16 +312,26 @@ impl LauncherConfig {
             .to_owned(),
         );
         out.insert("RAFX_MENU_RT".to_owned(), self.rt.clone());
-        out.insert("RAFX_AMBIENT".to_owned(), self.ambient.clone());
-        out.insert("RAFX_TEXTURE_QUALITY".to_owned(), self.texture_quality.clone());
-        out.insert("RAFX_SHARPEN".to_owned(), self.sharpen.clone());
+        for (k, v) in [
+            ("RAFX_AMBIENT", self.ambient.as_str()),
+            ("RAFX_TEXTURE_QUALITY", self.texture_quality.as_str()),
+            ("RAFX_SHARPEN", self.sharpen.as_str()),
+            ("RAFX_HDR", self.hdr.as_str()),
+            ("RAFX_PROMPTS", self.prompts.as_str()),
+        ] {
+            if !v.is_empty() {
+                out.insert(k.to_owned(), v.to_owned());
+            }
+        }
         out.insert(
             "RAFX_FULLSCREEN".to_owned(),
             if self.fullscreen { "1" } else { "0" }.to_owned(),
         );
-        out.insert("RAFX_HDR".to_owned(), self.hdr.clone());
         out.insert("RAFX_MNK".to_owned(), if self.mnk { "1" } else { "0" }.to_owned());
-        out.insert("RAFX_PROMPTS".to_owned(), self.prompts.clone());
+        out.insert(
+            crate::play::SETTINGS_VERSION_KEY.to_owned(),
+            crate::play::SETTINGS_VERSION.to_string(),
+        );
 
         let mut text = String::from("# Saved by Rafx Launcher\r\n");
         for (k, v) in out {
@@ -365,7 +377,8 @@ impl LauncherConfig {
                 self.framegen = "0".to_owned();
                 self.framegen_ready = false;
                 self.rt = "off".to_owned();
-                self.ambient = "0".to_owned();
+                // Keep default indirect lighting (0.8 + air) so indoor probes do not break into tile blocks.
+                self.ambient.clear();
                 self.texture_quality = "half".to_owned();
                 self.sharpen = "0.5".to_owned();
                 self.face_fix = true;
@@ -861,11 +874,30 @@ mod tests {
         assert!(!cfg.framegen_ready);
         assert_eq!(cfg.texture_quality, "half");
         assert!(cfg.face_fix);
+        assert!(cfg.ambient.is_empty());
         assert!(!cfg.extra.contains_key("RAFX_VRAM_BUDGET_MB"));
 
         let saved = cfg.to_settings_text();
+        assert!(saved.contains("RAFX_MENU_SETTINGS_VERSION=2"));
+        assert!(!saved.contains("RAFX_HDR="));
+        assert!(!saved.contains("RAFX_AMBIENT="));
+
+        let gtx1660s = HardwareInfo {
+            adapter_name: "NVIDIA GeForce GTX 1660 SUPER".to_owned(),
+            vram_bytes: 6144 << 20,
+            ram_gb: Some(16),
+        };
+        assert!(!gtx1660s.is_gtx_legacy());
+        let gtx1060 = HardwareInfo {
+            adapter_name: "NVIDIA GeForce GTX 1060 6GB".to_owned(),
+            vram_bytes: 6144 << 20,
+            ram_gb: Some(16),
+        };
+        assert!(gtx1060.is_gtx_legacy());
+
         let reloaded = LauncherConfig::from_files(&saved, "");
         assert_eq!(reloaded.preset, "lite");
         assert_eq!(reloaded.texture_quality, "half");
+        assert!(!reloaded.extra.contains_key("RAFX_MENU_SETTINGS_VERSION"));
     }
 }
