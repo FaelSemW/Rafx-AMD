@@ -192,7 +192,7 @@ pub fn draw_progress_bar(dc: HDC, r: RECT, pct: f32, dpi: i32) {
 }
 
 #[cfg(windows)]
-pub fn draw_cute_heart(dc: HDC, x: i32, y: i32, unit: i32) {
+pub fn draw_fallback_heart(dc: HDC, x: i32, y: i32, unit: i32) {
     const MASK: [&str; 6] = [
         ".XX.XX.",
         "XXXXXXX",
@@ -239,7 +239,7 @@ pub fn draw_app_icon(dc: HDC, x: i32, y: i32, size: i32) {
         if !icon.is_null() {
             let _ = DrawIconEx(dc, x, y, icon, sz, sz, 0, std::ptr::null_mut(), DI_NORMAL);
         } else {
-            draw_cute_heart(dc, x, y + sz / 4, (sz / 10).max(2));
+            draw_fallback_heart(dc, x, y + sz / 4, (sz / 10).max(2));
         }
     }
 }

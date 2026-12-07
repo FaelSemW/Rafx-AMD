@@ -953,7 +953,7 @@ mod ui {
         fill_rect(dc, client, colors::BG);
         draw_gradient_bar(dc, 0, 0, client.right, s(4));
 
-        // Top Header Card with Neon Kuromi icon
+        // Top Header Card with app icon
         let advice = st.hw.advice();
         let header_h = if advice.is_some() { s(114) } else { s(98) };
         fill_rect(dc, RECT { left: 0, top: s(4), right: client.right, bottom: header_h }, colors::HEADER);

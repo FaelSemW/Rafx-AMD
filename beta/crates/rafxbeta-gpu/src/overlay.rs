@@ -242,7 +242,7 @@ impl Look {
     }
 }
 
-/// Unified app colour palette ("dark roxo cute": velvet plum + sakura pink + pastel lilac).
+/// Unified app colour palette (velvet plum + sakura pink + pastel lilac).
 pub(crate) mod palette {
     pub(crate) const BG: [u8; 3] = [18, 10, 30];
     pub(crate) const HEADER: [u8; 3] = [28, 17, 48];

@@ -145,7 +145,7 @@ Caso prefira rodar o binário **`rafxbeta.exe`** diretamente sem abrir o launche
 ## Estrutura do Repositório
 
 - **`beta/` — ⭐ [ENGINE PRINCIPAL / MAIS FUNCIONAL]** Workspace isolado do **`RafxBeta`** (`v1.1.6`) com multi-worker detile, dirty-range diffing, relaxed sweep settle, workarounds `amdxc64`, suporte completo a presets do `RAFXBETA_UPSCALER_SCALE` e shaders de substituição (`beta/shaders/replace/`).
-- **`apps/rafx/`** — Executável unificado (`rafx.exe`): Launcher Win32 GUI (`beta.rs`, `beta_tab.rs`, `build.rs` com `rafx.ico` Neon Kuromi e verificação estrita do pacote FSR), integrando a aba **`4. Beta (Instável)`** e as abas clássicas.
+- **`apps/rafx/`** — Executável unificado (`rafx.exe`): Launcher Win32 GUI (`beta.rs`, `beta_tab.rs`, `build.rs` com `rafx.ico` e verificação estrita do pacote FSR), integrando a aba **`4. Beta (Instável)`** e as abas clássicas.
 - **`scripts/`** — Scripts de download oficial (`get-amd-fsr.ps1` v2.4.0 com `upscaler_dx12.dll`, `get-d3d12.ps1`, etc.) e telemetria.
-- **`docs/`** — Logo oficial Neon Kuromi (`docs/rafx-logo.png`), documentação e política de ativos ([docs/asset-policy.md](docs/asset-policy.md)).
+- **`docs/`** — Logo do projeto (`docs/rafx-logo.png`), documentação e política de ativos ([docs/asset-policy.md](docs/asset-policy.md)).
 - **`crates/rafx-*/`** — Crates do runtime clássico v1.x (legado/fallback: `rafx-core`, `rafx-loader`, `rafx-hle`, `rafx-gpu`, `rafx-shader`, `rafx-formats`, `rafx-game`, `rafx-xdk`).

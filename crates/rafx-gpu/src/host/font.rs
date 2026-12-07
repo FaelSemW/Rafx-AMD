@@ -17,7 +17,7 @@ pub(super) type Rgb = (u8, u8, u8);
 pub(super) const HEAD: &str = "Segoe UI";
 pub(super) const MONO: &str = "Consolas";
 
-/// The colours of every box ("dark roxo cute": velvet plum + sakura pink + pastel lilac).
+/// The colours of every box (velvet plum + sakura pink + pastel lilac).
 pub(super) mod theme {
     use super::Rgb;
     /// The box's background, its border, and the line between its parts.
