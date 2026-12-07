@@ -202,6 +202,14 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether any active render target blends alpha/translucency (glass,
+    /// overlays, phone/TV screens, hair cards, decals).
+    pub(crate) fn blended(&self) -> bool {
+        let count = (self.targets.NumRenderTargets as usize).clamp(1, 8);
+        let per_target = self.blend.IndependentBlendEnable.as_bool();
+        (0..count).any(|i| self.blend.RenderTarget[if per_target { i } else { 0 }].BlendEnable.as_bool())
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///

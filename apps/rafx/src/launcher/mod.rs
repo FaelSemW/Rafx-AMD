@@ -2,6 +2,7 @@
 //! Exposes NVIDIA DLSS, AMD FSR 3/4, Frame Gen, 30 FPS pacing, face fix, 1-click SDK downloads,
 //! %LOCALAPPDATA%\Rafx cache management, and background full-game/shader precompilation (%).
 
+pub mod beta;
 pub mod model;
 pub mod theme;
 pub mod worker;
@@ -9,9 +10,10 @@ pub mod worker;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, mpsc};
 
+use beta::{BetaConfig, BetaStatus, beta_home_dir, beta_logs_dir, clear_beta_cache, inspect_beta_status, load_beta_config, save_beta_config};
 use model::{HardwareInfo, LauncherConfig, PrecompileState, SdkStatus, Tab, home_dir, inspect_sdks, load_config, save_config};
 use theme::{colors, draw_app_icon, draw_gradient_bar, draw_progress_bar, draw_scrollbar, draw_text, fill_rect, fill_round_card, scale, wide};
-use worker::{ActiveProcesses, WM_WORKER_EVENT, WorkerEvent, detect_game_exe, launcher_dir, open_folder, pick_game_exe_dialog, probe_hardware, spawn_full_precompile, spawn_rafx_command};
+use worker::{ActiveProcesses, WM_WORKER_EVENT, WorkerEvent, detect_game_exe, launcher_dir, open_folder, pick_game_exe_dialog, probe_hardware, spawn_beta_launch, spawn_beta_nv_profile, spawn_beta_tool, spawn_full_precompile, spawn_rafx_command};
 
 const WINDOW_W: i32 = 1080;
 const WINDOW_H: i32 = 780;
@@ -38,6 +40,7 @@ enum Action {
     AutoDetectGame,
     SetConsole(&'static str),
     SetPreset(&'static str),
+    ApplyRecommended,
     SetFps(&'static str),
     SetRes(&'static str),
     SetDlss(&'static str),
@@ -62,6 +65,35 @@ enum Action {
     ClearShaders,
     OpenRafxFolder,
     RefreshStatus,
+    BetaAutoDetectGame,
+    BetaPickGame,
+    BetaSync,
+    BetaPreload,
+    BetaLaunch,
+    BetaLaunchRecommended,
+    BetaNvProfile(u32),
+    BetaSetConsole(&'static str),
+    BetaSetStreamBudget(&'static str),
+    BetaSetPipelineWait(&'static str),
+    BetaSetTextureDetail(&'static str),
+    BetaSetPreloadThreads(&'static str),
+    BetaSetFps(&'static str),
+    BetaSetDisplay(&'static str),
+    BetaSetRes(&'static str),
+    BetaSetUpscaler(&'static str),
+    BetaSetScale(&'static str),
+    BetaSetFrameGen(&'static str),
+    BetaSetGenerator(&'static str),
+    BetaSetControls(&'static str),
+    BetaSetPrompts(&'static str),
+    BetaToggleMfg,
+    BetaToggleSkipIntro,
+    BetaTogglePerfOverlay,
+    BetaDownloadSdk { label: &'static str, kind: &'static str },
+    BetaOpenFolder,
+    BetaOpenLogs,
+    BetaClearCache,
+    BetaZipLogs,
     LogTop,
     LogBottom,
     ToggleLogFollow,
@@ -76,8 +108,11 @@ struct HitRegion {
 struct AppState {
     tab: Tab,
     cfg: LauncherConfig,
+    has_saved_settings: bool,
     hw: HardwareInfo,
     sdks: SdkStatus,
+    beta_cfg: BetaConfig,
+    beta_status: BetaStatus,
     precompile: PrecompileState,
     game_running: bool,
     download_busy: Option<String>,
@@ -108,16 +143,23 @@ struct AppState {
 impl AppState {
     fn new() -> Self {
         rafx_core::renamed::carry_over_with(true);
+        let has_saved_settings = model::settings_file().is_file();
         let cfg = load_config();
+        let beta_cfg = load_beta_config(cfg.game_exe.as_deref());
         let hw = HardwareInfo::default();
-        let sdks = inspect_sdks(&launcher_dir(), &hw);
+        let dir = launcher_dir();
+        let sdks = inspect_sdks(&dir, &hw);
+        let beta_status = inspect_beta_status(&dir);
         let (tx, rx) = mpsc::channel();
         let empty = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
         Self {
             tab: Tab::Play,
             cfg,
+            has_saved_settings,
             hw,
             sdks,
+            beta_cfg,
+            beta_status,
             precompile: PrecompileState::default(),
             game_running: false,
             download_busy: None,
@@ -167,14 +209,41 @@ impl AppState {
         }
     }
 
+    fn persist_beta(&mut self) {
+        if let Err(e) = save_beta_config(&self.beta_cfg) {
+            self.status_banner = format!("Aviso ao salvar config Beta: {e}");
+        }
+    }
+
     fn refresh_sdks(&mut self) {
-        self.sdks = inspect_sdks(&launcher_dir(), &self.hw);
+        let dir = launcher_dir();
+        self.sdks = inspect_sdks(&dir, &self.hw);
+        self.beta_status = inspect_beta_status(&dir);
     }
 
     fn handle_event(&mut self, ev: WorkerEvent) {
         match ev {
             WorkerEvent::HardwareReady(hw) => {
                 self.hw = hw;
+                let mut changed = false;
+                if !self.has_saved_settings {
+                    let game = self.cfg.game_exe.clone();
+                    let auto_launch = self.cfg.auto_launch_after_precompile;
+                    self.cfg = LauncherConfig::recommended_for_hw(&self.hw);
+                    self.cfg.game_exe = game;
+                    self.cfg.auto_launch_after_precompile = auto_launch;
+                    self.has_saved_settings = true;
+                    changed = true;
+                } else if self.cfg.adapt_to_hardware(&self.hw) {
+                    changed = true;
+                }
+                if changed {
+                    self.persist();
+                    self.status_banner = format!(
+                        "Perfil ajustado automaticamente para {} ♥",
+                        if self.hw.adapter_name.is_empty() { "sua GPU" } else { &self.hw.adapter_name }
+                    );
+                }
                 self.refresh_sdks();
             }
             WorkerEvent::GameFound(Some(exe)) => {
@@ -182,6 +251,9 @@ impl AppState {
                     self.cfg.game_exe = Some(exe.clone());
                     self.persist();
                     self.push_log(format!("Jogo detectado: {}", exe.display()));
+                }
+                if self.beta_cfg.game_exe.is_none() {
+                    self.beta_cfg.game_exe = Some(exe);
                 }
             }
             WorkerEvent::GameFound(None) => {}
@@ -204,8 +276,13 @@ impl AppState {
             WorkerEvent::DownloadFinished { label, error } => {
                 self.download_busy = None;
                 self.refresh_sdks();
+                let folder = if label.starts_with("Beta") || label.contains("RafxBeta") {
+                    "%LOCALAPPDATA%\\RafxBeta"
+                } else {
+                    "%LOCALAPPDATA%\\Rafx"
+                };
                 self.status_banner = match error {
-                    None => format!("{label} instalado com sucesso em %LOCALAPPDATA%\\Rafx!"),
+                    None => format!("{label} concluído com sucesso em {folder}!"),
                     Some(e) => e,
                 };
             }
@@ -263,11 +340,92 @@ impl AppState {
         );
     }
 
+    fn start_beta_preload(&mut self) {
+        if self.game_running || self.precompile.active || self.download_busy.is_some() {
+            return;
+        }
+        if self.beta_cfg.game_exe.as_ref().is_none_or(|p| !p.is_file()) {
+            self.status_banner = "Selecione game_scarlett_master.exe na aba Beta (Instável)!".to_owned();
+            return;
+        }
+        self.persist_beta();
+        let label = "Beta Pré-compilação (Preload)".to_owned();
+        self.download_busy = Some(label.clone());
+        self.status_banner =
+            "Pré-compilando shaders/pipelines do RafxBeta (RAFXBETA_PRELOAD=1) em %LOCALAPPDATA%\\RafxBeta\\cache..."
+                .to_owned();
+        let args = self.beta_cfg.build_run_args();
+        let env = self.beta_cfg.build_preload_env();
+        self.push_log(format!(
+            "=== Pré-compilação Offline RafxBeta (RAFXBETA_PRELOAD=1): rafxbeta.exe {} ===",
+            args.join(" ")
+        ));
+        let is_rtx = self.hw.supports_dlss()
+            && !self.hw.adapter_name.is_empty()
+            && (self.beta_status.nv_heap_mb.is_some()
+                || self.hw.adapter_name.to_ascii_uppercase().contains("NVIDIA")
+                || self.hw.adapter_name.to_ascii_uppercase().contains("RTX"));
+        spawn_beta_launch(args, env, None, is_rtx, Some(label), self.hwnd, self.tx.clone());
+    }
+
+    fn launch_beta_game(&mut self, recommended_community: bool) {
+        if self.game_running || self.precompile.active || self.download_busy.is_some() {
+            return;
+        }
+        if self.beta_cfg.game_exe.as_ref().is_none_or(|p| !p.is_file()) {
+            self.status_banner = "Selecione game_scarlett_master.exe na aba Beta (Instável)!".to_owned();
+            return;
+        }
+        if recommended_community {
+            self.beta_cfg.console = "series-s".to_owned();
+            self.beta_cfg.stream_budget = "2500".to_owned();
+        }
+        self.persist_beta();
+        self.game_running = true;
+        let auto_nv_heap_mb = if matches!(self.beta_status.nv_heap_mb, Some(None) | Some(Some(0..=1023)))
+        {
+            Some(if self.hw.is_eight_gb() { 1024 } else { 2048 })
+        } else {
+            None
+        };
+        let is_rtx = self.hw.supports_dlss()
+            && !self.hw.adapter_name.is_empty()
+            && (self.beta_status.nv_heap_mb.is_some()
+                || self.hw.adapter_name.to_ascii_uppercase().contains("NVIDIA")
+                || self.hw.adapter_name.to_ascii_uppercase().contains("RTX"));
+        self.status_banner = if recommended_community {
+            "RafxBeta (Series S + Stream 2500 Limpo) rodando — %LOCALAPPDATA%\\RafxBeta".to_owned()
+        } else {
+            "RafxBeta (Modo Original v1.1.6 Limpo) rodando — %LOCALAPPDATA%\\RafxBeta".to_owned()
+        };
+        let args = self.beta_cfg.build_run_args();
+        let env = self.beta_cfg.build_env();
+        self.push_log(format!(
+            "=== Iniciando Beta Limpo (estilo launch.ps1): rafxbeta.exe {} [Home: {}] ===",
+            args.join(" "),
+            beta_home_dir().display(),
+        ));
+        spawn_beta_launch(
+            args,
+            env,
+            auto_nv_heap_mb,
+            is_rtx,
+            None,
+            self.hwnd,
+            self.tx.clone(),
+        );
+    }
+
     fn trigger_action(&mut self, action: Action) {
         match action {
             Action::SwitchTab(tab) => {
                 self.tab = tab;
                 self.scroll_y = 0;
+                if tab == Tab::Beta && beta::has_embedded_beta() {
+                    if let Err(e) = beta::sync_beta_runtime(&launcher_dir()) {
+                        self.push_log(format!("Aviso ao extrair RafxBeta embutido: {e}"));
+                    }
+                }
                 self.refresh_sdks();
             }
             Action::PickGame => {
@@ -286,28 +444,82 @@ impl AppState {
                     self.status_banner = "game_scarlett_master.exe não encontrado automaticamente. Clique em Procurar Jogo.".to_owned();
                 }
             }
-            Action::SetConsole(v) => { self.cfg.console = v.to_owned(); self.persist(); }
+            Action::SetConsole(v) => {
+                self.cfg.preset = "custom".to_owned();
+                self.cfg.console = v.to_owned();
+                self.cfg.adapt_to_hardware(&self.hw);
+                self.persist();
+            }
+            Action::ApplyRecommended => {
+                let game = self.cfg.game_exe.clone();
+                let fullscreen = self.cfg.fullscreen;
+                let mnk = self.cfg.mnk;
+                let prompts = self.cfg.prompts.clone();
+                let hdr = self.cfg.hdr.clone();
+                let auto_launch = self.cfg.auto_launch_after_precompile;
+                self.cfg = LauncherConfig::recommended_for_hw(&self.hw);
+                self.cfg.game_exe = game;
+                self.cfg.fullscreen = fullscreen;
+                self.cfg.mnk = mnk;
+                self.cfg.prompts = prompts;
+                self.cfg.hdr = hdr;
+                self.cfg.auto_launch_after_precompile = auto_launch;
+                self.persist();
+                self.status_banner = format!("Configuração recomendada aplicada para {} ♥", self.hw.adapter_name);
+            }
             Action::SetPreset(v) => {
-                self.cfg.apply_preset(v);
+                self.cfg.apply_preset_for_hw(v, &self.hw);
                 self.persist();
                 self.status_banner = match v {
-                    "lite" => "Modo Lite (6 GB VRAM / 16 GB RAM) aplicado — Series S, FG Off, 30 FPS ♥".to_owned(),
-                    "ultra" => "Modo Ultra Performance aplicado — uso mínimo de VRAM".to_owned(),
-                    _ => "Modo Equilibrado aplicado — 30 FPS Estável + Face Fix ON".to_owned(),
+                    "lite" => "Modo Leve / 6 GB aplicado — prioriza estabilidade e FPS ♥".to_owned(),
+                    "medium" => "Modo Equilibrado aplicado — boa imagem e desempenho para sua GPU ♥".to_owned(),
+                    "high" => "Modo Qualidade aplicado respeitando os limites da sua GPU ♥".to_owned(),
+                    "ultra" => "Modo Ultra Perf aplicado — uso mínimo de VRAM".to_owned(),
+                    _ => "Perfil Personalizado ativo ♥".to_owned(),
                 };
             }
-            Action::SetFps(v) => { self.cfg.fps = v.to_owned(); self.persist(); }
-            Action::SetRes(v) => { self.cfg.res = v.to_owned(); self.persist(); }
-            Action::SetDlss(v) => { self.cfg.dlss = v.to_owned(); self.persist(); }
-            Action::SetDlssPreset(v) => { self.cfg.dlss_preset = v.to_owned(); self.persist(); }
-            Action::SetFrameGen(v) => { self.cfg.framegen = v.to_owned(); self.persist(); }
-            Action::SetFgType(v) => { self.cfg.fg_type = v.to_owned(); self.persist(); }
-            Action::ToggleFrameGenReady => { self.cfg.framegen_ready = !self.cfg.framegen_ready; self.persist(); }
-            Action::ToggleFaceFix => { self.cfg.face_fix = !self.cfg.face_fix; self.persist(); }
-            Action::SetRt(v) => { self.cfg.rt = v.to_owned(); self.persist(); }
-            Action::SetAmbient(v) => { self.cfg.ambient = v.to_owned(); self.persist(); }
-            Action::SetTexQuality(v) => { self.cfg.texture_quality = v.to_owned(); self.persist(); }
-            Action::SetSharpen(v) => { self.cfg.sharpen = v.to_owned(); self.persist(); }
+            Action::SetFps(v) => { self.cfg.preset = "custom".to_owned(); self.cfg.fps = v.to_owned(); self.persist(); }
+            Action::SetRes(v) => { self.cfg.preset = "custom".to_owned(); self.cfg.res = v.to_owned(); self.persist(); }
+            Action::SetDlss(v) => {
+                self.cfg.preset = "custom".to_owned();
+                self.cfg.dlss = v.to_owned();
+                self.cfg.adapt_to_hardware(&self.hw);
+                self.persist();
+            }
+            Action::SetDlssPreset(v) => {
+                self.cfg.preset = "custom".to_owned();
+                self.cfg.dlss_preset = v.to_owned();
+                self.cfg.adapt_to_hardware(&self.hw);
+                self.persist();
+            }
+            Action::SetFrameGen(v) => {
+                self.cfg.preset = "custom".to_owned();
+                self.cfg.framegen = v.to_owned();
+                self.cfg.adapt_to_hardware(&self.hw);
+                self.persist();
+            }
+            Action::SetFgType(v) => {
+                self.cfg.preset = "custom".to_owned();
+                self.cfg.fg_type = v.to_owned();
+                self.cfg.adapt_to_hardware(&self.hw);
+                self.persist();
+            }
+            Action::ToggleFrameGenReady => {
+                self.cfg.preset = "custom".to_owned();
+                self.cfg.framegen_ready = !self.cfg.framegen_ready;
+                self.cfg.adapt_to_hardware(&self.hw);
+                self.persist();
+            }
+            Action::ToggleFaceFix => { self.cfg.preset = "custom".to_owned(); self.cfg.face_fix = !self.cfg.face_fix; self.persist(); }
+            Action::SetRt(v) => {
+                self.cfg.preset = "custom".to_owned();
+                self.cfg.rt = v.to_owned();
+                self.cfg.adapt_to_hardware(&self.hw);
+                self.persist();
+            }
+            Action::SetAmbient(v) => { self.cfg.preset = "custom".to_owned(); self.cfg.ambient = v.to_owned(); self.persist(); }
+            Action::SetTexQuality(v) => { self.cfg.preset = "custom".to_owned(); self.cfg.texture_quality = v.to_owned(); self.persist(); }
+            Action::SetSharpen(v) => { self.cfg.preset = "custom".to_owned(); self.cfg.sharpen = v.to_owned(); self.persist(); }
             Action::ToggleFullscreen => { self.cfg.fullscreen = !self.cfg.fullscreen; self.persist(); }
             Action::SetHdr(v) => { self.cfg.hdr = v.to_owned(); self.persist(); }
             Action::ToggleMnk => { self.cfg.mnk = !self.cfg.mnk; self.persist(); }
@@ -351,7 +563,123 @@ impl AppState {
             Action::OpenRafxFolder => open_folder(&home_dir()),
             Action::RefreshStatus => {
                 self.refresh_sdks();
-                self.status_banner = "Status dos SDKs e cache Rafx atualizado!".to_owned();
+                self.status_banner = "Status dos SDKs e caches Rafx / RafxBeta atualizado!".to_owned();
+            }
+            Action::BetaAutoDetectGame => {
+                if let Some(p) = detect_game_exe() {
+                    self.beta_cfg.game_exe = Some(p.clone());
+                    self.persist_beta();
+                    self.status_banner = format!("Beta: encontrado {}", p.display());
+                } else {
+                    self.status_banner = "Beta: game_scarlett_master.exe não encontrado automaticamente.".to_owned();
+                }
+            }
+            Action::BetaPickGame => {
+                if let Some(p) = pick_game_exe_dialog(self.beta_cfg.game_exe.as_deref()) {
+                    self.beta_cfg.game_exe = Some(p.clone());
+                    self.persist_beta();
+                    self.status_banner = format!("Beta: jogo selecionado {}", p.display());
+                }
+            }
+            Action::BetaSync => {
+                if self.download_busy.is_some() || self.game_running {
+                    return;
+                }
+                self.download_busy = Some("Sincronização RafxBeta".to_owned());
+                self.status_banner = "Sincronizando binários RafxBeta para %LOCALAPPDATA%\\RafxBeta\\bin...".to_owned();
+                self.push_log("=== Sincronizando RafxBeta (rafxbeta.exe + shader-replace) em %LOCALAPPDATA%\\RafxBeta\\bin ===".to_owned());
+                spawn_rafx_command(
+                    "Sincronização RafxBeta".to_owned(),
+                    vec!["beta-sdk".to_owned(), "sync".to_owned()],
+                    self.hwnd,
+                    self.tx.clone(),
+                    false,
+                );
+            }
+            Action::BetaPreload => self.start_beta_preload(),
+            Action::BetaLaunch => self.launch_beta_game(false),
+            Action::BetaLaunchRecommended => self.launch_beta_game(true),
+            Action::BetaNvProfile(mb) => {
+                if self.download_busy.is_some() || self.game_running {
+                    return;
+                }
+                let label = format!("Beta NVIDIA Shader Heap ({mb} MB)");
+                self.download_busy = Some(label.clone());
+                self.status_banner = format!("Aplicando perfil NVIDIA nv-profile --mb {mb} (confirme o prompt Admin UAC)...");
+                self.push_log(format!("=== Aplicando `rafxbeta.exe nv-profile --mb {mb}` (perfil NVIDIA RafxBeta) ==="));
+                spawn_beta_nv_profile(mb, self.hwnd, self.tx.clone());
+            }
+            Action::BetaSetConsole(v) => { self.beta_cfg.console = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetStreamBudget(v) => { self.beta_cfg.stream_budget = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetPipelineWait(v) => { self.beta_cfg.pipeline_wait_ms = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetTextureDetail(v) => { self.beta_cfg.texture_detail = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetPreloadThreads(v) => { self.beta_cfg.preload_threads = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetFps(v) => { self.beta_cfg.fps = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetDisplay(v) => { self.beta_cfg.display_mode = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetRes(v) => { self.beta_cfg.resolution = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetUpscaler(v) => { self.beta_cfg.upscaler = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetScale(v) => { self.beta_cfg.upscaler_scale = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetFrameGen(v) => { self.beta_cfg.framegen = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetGenerator(v) => { self.beta_cfg.frame_generator = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetControls(v) => { self.beta_cfg.controls = v.to_owned(); self.persist_beta(); }
+            Action::BetaSetPrompts(v) => { self.beta_cfg.prompts = v.to_owned(); self.persist_beta(); }
+            Action::BetaToggleMfg => { self.beta_cfg.mfg_unlocker = !self.beta_cfg.mfg_unlocker; self.persist_beta(); }
+            Action::BetaToggleSkipIntro => { self.beta_cfg.skip_intro = !self.beta_cfg.skip_intro; self.persist_beta(); }
+            Action::BetaTogglePerfOverlay => { self.beta_cfg.perf_overlay = !self.beta_cfg.perf_overlay; self.persist_beta(); }
+            Action::BetaDownloadSdk { label, kind } => {
+                if self.download_busy.is_some() || self.game_running {
+                    return;
+                }
+                self.download_busy = Some(label.to_owned());
+                self.status_banner = format!("Baixando {label} em %LOCALAPPDATA%\\RafxBeta...");
+                self.push_log(format!("=== Baixando {label} (isolado em %LOCALAPPDATA%\\RafxBeta) ==="));
+                spawn_rafx_command(
+                    label.to_owned(),
+                    vec!["beta-sdk".to_owned(), kind.to_owned()],
+                    self.hwnd,
+                    self.tx.clone(),
+                    false,
+                );
+            }
+            Action::BetaOpenFolder => {
+                let dir = beta_home_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_folder(&dir);
+            }
+            Action::BetaOpenLogs => {
+                let dir = beta_logs_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                open_folder(&dir);
+            }
+            Action::BetaClearCache => {
+                if self.game_running || self.download_busy.is_some() {
+                    return;
+                }
+                match clear_beta_cache() {
+                    Ok(()) => {
+                        self.refresh_sdks();
+                        self.status_banner = "Cache do RafxBeta limpo (saves preservados)!".to_owned();
+                        self.push_log("Cache e temporários removidos de %LOCALAPPDATA%\\RafxBeta\\cache.".to_owned());
+                    }
+                    Err(e) => {
+                        self.status_banner = format!("Erro ao limpar cache Beta: {e}");
+                    }
+                }
+            }
+            Action::BetaZipLogs => {
+                if self.download_busy.is_some() || self.game_running {
+                    return;
+                }
+                self.download_busy = Some("Beta Zip Logs".to_owned());
+                self.status_banner = "Empacotando logs do RafxBeta em %LOCALAPPDATA%\\RafxBeta\\logs...".to_owned();
+                self.push_log("=== Empacotando logs isolados do RafxBeta (`rafxbeta.exe zip-logs`) ===".to_owned());
+                spawn_beta_tool(
+                    "Beta Zip Logs".to_owned(),
+                    vec!["zip-logs".to_owned()],
+                    self.beta_cfg.build_env(),
+                    self.hwnd,
+                    self.tx.clone(),
+                );
             }
             Action::LogTop => {
                 self.log_auto_follow = false;
@@ -379,6 +707,8 @@ fn lock_state() -> std::sync::MutexGuard<'static, Option<AppState>> {
 
 #[cfg(windows)]
 mod ui {
+    #[path = "../beta_tab.rs"]
+    mod beta_tab;
     use super::*;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -679,9 +1009,10 @@ mod ui {
 
         // Navigation Tabs cleanly spaced
         let tabs = [
-            ("1. Jogar & Config", Tab::Play, s(172)),
-            ("2. Pré-compilar Shaders (%)", Tab::Precompile, s(226)),
-            ("3. Downloads (AMD/NVIDIA) & Pasta", Tab::Downloads, s(266)),
+            ("1. Jogar & Config", Tab::Play, s(154)),
+            ("2. Pré-compilar (%)", Tab::Precompile, s(164)),
+            ("3. Downloads & Pasta", Tab::Downloads, s(176)),
+            ("4. Beta (Instável)", Tab::Beta, s(168)),
         ];
         let mut tx = s(20);
         let tab_y = header_h - s(31);
@@ -704,6 +1035,7 @@ mod ui {
             Tab::Play => paint_play_tab(dc, client, st, body_top, body_bot, dpi),
             Tab::Precompile => paint_precompile_tab(dc, client, st, body_top, body_bot, dpi),
             Tab::Downloads => paint_downloads_tab(dc, client, st, body_top, body_bot, dpi),
+            Tab::Beta => beta_tab::paint_beta_tab(dc, client, st, body_top, body_bot, dpi),
         }
 
         // Restore clip before painting main scrollbar and sticky footer bar.
@@ -744,15 +1076,31 @@ mod ui {
             right: client.right - s(266),
             bottom: fy + s(50),
         };
-        draw_button(
-            dc,
-            st,
-            pre_btn,
-            if st.precompile.active { "Vendo Progresso (%)" } else { "Pré-compilar Tudo (%)" },
-            if st.precompile.active { Action::SwitchTab(Tab::Precompile) } else { Action::StartPrecompile },
-            BtnStyle::Normal,
-            dpi,
-        );
+        if st.tab == Tab::Beta {
+            draw_button(
+                dc,
+                st,
+                pre_btn,
+                if st.download_busy.as_deref() == Some("Beta Pré-compilação (Preload)") {
+                    "Pré-compilando Beta..."
+                } else {
+                    "Pré-compilar Beta"
+                },
+                Action::BetaPreload,
+                BtnStyle::Normal,
+                dpi,
+            );
+        } else {
+            draw_button(
+                dc,
+                st,
+                pre_btn,
+                if st.precompile.active { "Vendo Progresso (%)" } else { "Pré-compilar Tudo (%)" },
+                if st.precompile.active { Action::SwitchTab(Tab::Precompile) } else { Action::StartPrecompile },
+                BtnStyle::Normal,
+                dpi,
+            );
+        }
 
         let play_btn = RECT {
             left: client.right - s(254),
@@ -760,15 +1108,27 @@ mod ui {
             right: client.right - s(20),
             bottom: fy + s(52),
         };
-        draw_button(
-            dc,
-            st,
-            play_btn,
-            if st.game_running { "Jogo em Execução ♥" } else { "Abrir Americas | Rafx" },
-            Action::LaunchGame { skip_preload: st.precompile.finished },
-            BtnStyle::Primary,
-            dpi,
-        );
+        if st.tab == Tab::Beta {
+            draw_button(
+                dc,
+                st,
+                play_btn,
+                if st.game_running { "Beta em Execução ♥" } else { "Jogar Beta (v1.1.6)" },
+                Action::BetaLaunch,
+                BtnStyle::Primary,
+                dpi,
+            );
+        } else {
+            draw_button(
+                dc,
+                st,
+                play_btn,
+                if st.game_running { "Jogo em Execução ♥" } else { "Abrir Americas | Rafx" },
+                Action::LaunchGame { skip_preload: st.precompile.finished },
+                BtnStyle::Primary,
+                dpi,
+            );
+        }
     }
 
     fn paint_play_tab(
@@ -848,18 +1208,30 @@ mod ui {
         let lw = col_w - s(28);
         let rw = col_w - s(28);
 
+        let has_dlss = st.hw.supports_dlss();
+        let has_fg_native = st.hw.supports_dlss_fg();
+        let has_2030 = st.hw.supports_rtx_20_30_fg();
+        let has_rt_hw = st.hw.supports_hw_rt();
+        let has_blackwell = st.hw.supports_blackwell_mfg();
+
         let console = st.cfg.console.clone();
         let console_items = [
             ("Auto GPU", Action::SetConsole("auto"), console == "auto"),
-            ("Series S (8GB)", Action::SetConsole("series-s"), console == "series-s"),
-            ("Series X (16GB)", Action::SetConsole("series-x"), console == "series-x"),
+            ("Series S (Leve)", Action::SetConsole("series-s"), console == "series-s"),
+            ("Series X (Completo)", Action::SetConsole("series-x"), console == "series-x"),
         ];
         let preset = st.cfg.preset.clone();
         let preset_items = [
-            ("Equilibrado (Estável)", Action::SetPreset("custom"), preset == "custom"),
-            ("Lite (6GB/16GB)", Action::SetPreset("lite"), preset == "lite"),
-            ("Ultra Perf", Action::SetPreset("ultra"), preset == "ultra"),
+            ("Auto (Sua GPU)", Action::ApplyRecommended, false),
+            ("Leve (FPS / 6GB)", Action::SetPreset("lite"), preset == "lite"),
+            ("Equilibrado", Action::SetPreset("medium"), preset == "medium"),
+            ("Qualidade", Action::SetPreset("high"), preset == "high"),
         ];
+        let preset_title = if preset == "custom" {
+            "Modo Rápido (Personalizado ativo)"
+        } else {
+            "Modo Rápido (Predefinições)"
+        };
         let fps = st.cfg.fps.clone();
         let fps_items = [
             ("30 FPS Real", Action::SetFps("30"), fps == "30"),
@@ -868,12 +1240,26 @@ mod ui {
             ("120 FPS", Action::SetFps("120"), fps == "120"),
             ("Livre", Action::SetFps("1000"), fps == "1000"),
         ];
+
+        let dlss = st.cfg.dlss.clone();
+        let effective_series_s = console == "series-s" || (console == "auto" && st.hw.is_eight_gb());
         let res = st.cfg.res.clone();
-        let res_items = [
-            ("1080p->1440p", Action::SetRes("1080to1440"), res == "1080to1440"),
-            ("1440p Nativo", Action::SetRes("1440"), res == "1440"),
-            ("4K (2160p)", Action::SetRes("4k"), res == "4k"),
-        ];
+        let res_items: Vec<(&'static str, Action, bool)> = if effective_series_s && (!has_dlss || dlss == "off") {
+            vec![("1080p Nativo (Series S)", Action::SetRes("1080to1440"), true)]
+        } else if effective_series_s {
+            vec![
+                ("1080p Nativo (Series S)", Action::SetRes("1080to1440"), res == "1080to1440"),
+                ("1440p", Action::SetRes("1440"), res == "1440"),
+                ("4K (2160p)", Action::SetRes("4k"), res == "4k"),
+            ]
+        } else {
+            vec![
+                ("1080p->1440p", Action::SetRes("1080to1440"), res == "1080to1440"),
+                ("1440p Nativo", Action::SetRes("1440"), res == "1440"),
+                ("4K (2160p)", Action::SetRes("4k"), res == "4k"),
+            ]
+        };
+
         let face_fix = st.cfg.face_fix;
         let face_items = [
             ("Face Fix ATIVO", Action::ToggleFaceFix, face_fix),
@@ -892,59 +1278,113 @@ mod ui {
             ("Xbox", Action::SetPrompts("xbox"), prompts == "xbox"),
         ];
 
-        let dlss = st.cfg.dlss.clone();
-        let dlss_items = [
-            ("Off", Action::SetDlss("off"), dlss == "off"),
-            ("Quality", Action::SetDlss("quality"), dlss == "quality"),
-            ("Balanced", Action::SetDlss("balanced"), dlss == "balanced"),
-            ("Performance", Action::SetDlss("performance"), dlss == "performance"),
-            ("Ultra Perf", Action::SetDlss("ultra-performance"), dlss == "ultra-performance"),
-            ("DLAA", Action::SetDlss("dlaa"), dlss == "dlaa"),
-        ];
+        let dlss_items: Vec<(&'static str, Action, bool)> = if !has_dlss {
+            vec![("Nativo do Jogo (GPU sem DLSS)", Action::SetDlss("off"), true)]
+        } else if effective_series_s {
+            vec![
+                ("Off", Action::SetDlss("off"), dlss == "off"),
+                ("Quality (720p)", Action::SetDlss("quality"), dlss == "quality" || dlss == "dlaa"),
+                ("Balanced (626p)", Action::SetDlss("balanced"), dlss == "balanced"),
+                ("Performance (540p)", Action::SetDlss("performance"), dlss == "performance"),
+                ("Ultra Perf (360p)", Action::SetDlss("ultra-performance"), dlss == "ultra-performance"),
+            ]
+        } else {
+            vec![
+                ("Off", Action::SetDlss("off"), dlss == "off"),
+                ("Quality", Action::SetDlss("quality"), dlss == "quality"),
+                ("Balanced", Action::SetDlss("balanced"), dlss == "balanced"),
+                ("Performance", Action::SetDlss("performance"), dlss == "performance"),
+                ("Ultra Perf", Action::SetDlss("ultra-performance"), dlss == "ultra-performance"),
+                ("DLAA", Action::SetDlss("dlaa"), dlss == "dlaa"),
+            ]
+        };
+
         let fg = st.cfg.framegen.clone();
-        let fg_items = [
-            ("Off", Action::SetFrameGen("0"), fg == "0"),
-            ("2x", Action::SetFrameGen("2"), fg == "2"),
-            ("3x", Action::SetFrameGen("3"), fg == "3"),
-            ("4x", Action::SetFrameGen("4"), fg == "4"),
-            ("5x", Action::SetFrameGen("5"), fg == "5"),
-            ("6x", Action::SetFrameGen("6"), fg == "6"),
-        ];
+        let fg_items: Vec<(&'static str, Action, bool)> = if !has_dlss {
+            vec![("Indisponível nesta GPU", Action::SetFrameGen("0"), true)]
+        } else if has_blackwell {
+            vec![
+                ("Off", Action::SetFrameGen("0"), fg == "0"),
+                ("2x", Action::SetFrameGen("2"), fg == "2"),
+                ("3x", Action::SetFrameGen("3"), fg == "3"),
+                ("4x", Action::SetFrameGen("4"), fg == "4"),
+                ("5x", Action::SetFrameGen("5"), fg == "5"),
+                ("6x", Action::SetFrameGen("6"), fg == "6"),
+            ]
+        } else {
+            vec![
+                ("Off", Action::SetFrameGen("0"), fg == "0"),
+                ("2x", Action::SetFrameGen("2"), fg == "2"),
+            ]
+        };
+
         let fg_type = st.cfg.fg_type.clone();
         let fg_ready = st.cfg.framegen_ready;
-        let fg_type_items = [
-            ("Auto", Action::SetFgType("auto"), fg_type == "auto"),
-            ("NVIDIA DLSS", Action::SetFgType("dlss"), fg_type == "dlss"),
-            ("AMD FSR 3", Action::SetFgType("fsr"), fg_type == "fsr"),
-            ("FSR 4 (PC)", Action::SetFgType("fsr4"), fg_type == "fsr4"),
-            ("Deixar FG Pronto", Action::ToggleFrameGenReady, fg_ready),
-        ];
+        let mut fg_type_items: Vec<(&'static str, Action, bool)> = if !has_dlss {
+            vec![("Sem Frame Gen nativo", Action::SetFgType("auto"), fg_type != "fsr4")]
+        } else if has_fg_native {
+            vec![
+                ("Auto", Action::SetFgType("auto"), fg_type == "auto"),
+                ("NVIDIA DLSS", Action::SetFgType("dlss"), fg_type == "dlss"),
+                ("AMD FSR 3", Action::SetFgType("fsr"), fg_type == "fsr"),
+                ("Deixar FG Pronto", Action::ToggleFrameGenReady, fg_ready),
+            ]
+        } else if has_2030 {
+            vec![
+                ("Auto (FSR 3 / MFG)", Action::SetFgType("auto"), fg_type == "auto"),
+                ("AMD FSR 3", Action::SetFgType("fsr"), fg_type == "fsr"),
+                ("Deixar FG Pronto", Action::ToggleFrameGenReady, fg_ready),
+            ]
+        } else {
+            vec![("Auto", Action::SetFgType("auto"), true)]
+        };
+        if st.sdks.fsr_installed && fg_type == "fsr4" {
+            fg_type_items.push(("FSR 4 (PC)", Action::SetFgType("fsr4"), true));
+        }
+
         let rt = st.cfg.rt.clone();
         let dp = st.cfg.dlss_preset.clone();
-        let rt_items = [
+        let mut rt_items: Vec<(&'static str, Action, bool)> = vec![
             ("RT Off", Action::SetRt("off"), rt == "off"),
             ("RT Soft", Action::SetRt("software"), rt == "software"),
-            ("RT HW", Action::SetRt("hardware"), rt == "hardware"),
-            ("DLSS Auto", Action::SetDlssPreset(""), dp.is_empty()),
-            ("K", Action::SetDlssPreset("k"), dp == "k"),
-            ("M", Action::SetDlssPreset("m"), dp == "m"),
         ];
+        if has_rt_hw {
+            rt_items.push(("RT HW", Action::SetRt("hardware"), rt == "hardware"));
+        }
+        if has_dlss && dlss != "off" {
+            rt_items.push(("DLSS Auto", Action::SetDlssPreset(""), dp.is_empty()));
+            rt_items.push(("K", Action::SetDlssPreset("k"), dp == "k"));
+            rt_items.push(("M", Action::SetDlssPreset("m"), dp == "m"));
+        }
+
         let tq = st.cfg.texture_quality.clone();
         let amb = st.cfg.ambient.clone();
         let shp = st.cfg.sharpen.clone();
-        let extra_items = [
-            ("Text. Full", Action::SetTexQuality(""), tq.is_empty()),
+        let mut extra_items: Vec<(&'static str, Action, bool)> = vec![
+            ("Text. Full", Action::SetTexQuality(""), tq.is_empty() || tq == "full"),
+            ("High", Action::SetTexQuality("high"), tq == "high"),
+            ("Médio", Action::SetTexQuality("medium"), tq == "medium"),
             ("Half", Action::SetTexQuality("half"), tq == "half"),
             ("Low", Action::SetTexQuality("low"), tq == "low"),
+            ("Luz Suave", Action::SetAmbient("0.5"), amb == "0.5"),
             ("Luz 0.8", Action::SetAmbient(""), amb.is_empty()),
-            ("Luz Off", Action::SetAmbient("0"), amb == "0"),
-            ("Sharpen Off", Action::SetSharpen(""), shp.is_empty()),
-            ("Sharpen 0.5", Action::SetSharpen("0.5"), shp == "0.5"),
+            ("Luz 1.0", Action::SetAmbient("1.0"), amb == "1.0"),
         ];
+        if has_dlss && dlss != "off" {
+            extra_items.push(("Sharpen Off", Action::SetSharpen(""), shp.is_empty() || shp == "0"));
+            extra_items.push(("Sharpen 0.5", Action::SetSharpen("0.5"), shp == "0.5"));
+        }
 
         let left_h = measure_chips_rows(
             lw,
-            &[&console_items, &preset_items, &fps_items, &res_items, &face_items, &screen_items],
+            &[
+                &preset_items,
+                &console_items,
+                &fps_items,
+                &res_items,
+                &face_items,
+                &screen_items,
+            ],
             dpi,
         );
         let right_h = measure_chips_rows(
@@ -974,7 +1414,7 @@ mod ui {
         let mut ly = y + s(14);
         draw_text(
             dc,
-            "Desempenho, 30 FPS Estável & Correções",
+            "Desempenho, FPS & Correções",
             RECT { left: lx + s(14), top: ly, right: lx + s(14) + lw, bottom: ly + s(22) },
             14,
             700,
@@ -984,8 +1424,8 @@ mod ui {
             false,
         );
         ly += s(28);
+        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], preset_title, &preset_items, dpi);
         ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Perfil de Console (VRAM)", &console_items, dpi);
-        ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Modo de Desempenho", &preset_items, dpi);
         ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Limite de FPS (Timer de Alta Precisão)", &fps_items, dpi);
         ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Resolução de Saída", &res_items, dpi);
         ly = draw_chips_row(dc, st, [lx + s(14), ly, lw], "Correção de Rostos & Bonecos (Sem Pixel)", &face_items, dpi);
@@ -994,7 +1434,11 @@ mod ui {
         let mut ry = y + s(14);
         draw_text(
             dc,
-            "NVIDIA DLSS · AMD FSR · Frame Generation",
+            if has_dlss {
+                "DLSS · Frame Gen · Qualidade Visual"
+            } else {
+                "Escala Nativa · Ray Tracing · Qualidade"
+            },
             RECT { left: rx + s(14), top: ry, right: rx + s(14) + rw, bottom: ry + s(22) },
             14,
             700,
@@ -1004,11 +1448,11 @@ mod ui {
             false,
         );
         ry += s(28);
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Upscaler (DLSS / Qualidade Interna)", &dlss_items, dpi);
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Frame Generation (Multiplicador)", &fg_items, dpi);
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Motor Frame Gen (NVIDIA / AMD)", &fg_type_items, dpi);
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Ray Tracing & Preset DLSS", &rt_items, dpi);
-        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Qualidade, Iluminação Indireta & Nitidez", &extra_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Upscaler", &dlss_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Frame Generation", &fg_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Motor Frame Gen", &fg_type_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], if has_dlss { "Ray Tracing & Preset DLSS" } else { "Ray Tracing" }, &rt_items, dpi);
+        ry = draw_chips_row(dc, st, [rx + s(14), ry, rw], "Texturas, Luz Indireta & Nitidez", &extra_items, dpi);
 
         let content_end = (ly.max(ry).max(y + card_h) + st.scroll_y) - body_top + s(16);
         st.max_scroll = (content_end - (body_bot - body_top)).max(0);

@@ -331,6 +331,20 @@ fn chroma_scrub_for(env: Option<&std::ffi::OsStr>) -> bool {
     env.is_some_and(|v| v == "1")
 }
 
+/// Suppresses high-frequency screen-probe stipple spikes on shadowed surfaces
+/// when ray tracing is off (`RAFX_AMBIENT_CLEAN=0` disables it).
+fn clean_was_for(env: Option<&std::ffi::OsStr>) -> bool {
+    !env.is_some_and(|v| {
+        let t = v.to_string_lossy();
+        matches!(t.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false")
+    })
+}
+
+fn clean_was() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| clean_was_for(std::env::var_os("RAFX_AMBIENT_CLEAN").as_deref()))
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -582,13 +596,46 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+#ifdef RAISE
+groupshared float3 tile_was[8][8];
+groupshared float tile_z[8][8];
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void raise(uint3 at : SV_DispatchThreadID) {
+void raise(uint3 at : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     float2 size = float2(width, height);
-    if (at.x >= width || at.y >= height) return;
-    int2 p = int2(at.xy);
+    bool clean = (chroma_scrub & 2u) != 0u;
+    bool chroma = (chroma_scrub & 1u) != 0u;
+    bool in_bounds = at.x < width && at.y < height;
+    int2 p = int2(min(at.xy, uint2(max(width, 1u) - 1u, max(height, 1u) - 1u)));
     float3 c = seen(p, size);
+    float3 was = 0.0;
+    if (in_bounds) {
+        was = unpack(light[p]);
+        was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+        // Magenta/violet garbage the probes' memory held (green far under red and
+        // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
+        // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
+        // sheet of paper in the prison cell; not an AMD-only fault.
+        if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+        // And the bluer kind of it (blue over 2.5x green and over red): left as
+        // a faint violet by the line above. The sky's light keeps green above
+        // 0.4x blue, sunsets keep blue low, so neither is touched.
+        if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
+        if (chroma) {
+            // Opt-in chromatic probe-garbage scrub (`RAFX_AMBIENT_CHROMA_SCRUB=1`):
+            // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
+            // spikes left by unbuilt/stale screen probes on thin foliage edges.
+            // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
+            // and natural foliage bounce stay within these channel ratios.
+            if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
+            if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+        }
+    }
+    tile_was[gtid.y][gtid.x] = was;
+    tile_z[gtid.y][gtid.x] = in_bounds ? c.z : -1.0;
+    GroupMemoryBarrierWithGroupSync();
+    if (!in_bounds) return;
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -619,8 +666,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
         return;
     }
     // Between the four points around, those at its own depth first; which
-    // four is dithered a little.
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    // four is dithered a little (reduced when cleaning non-RT probe stipple).
+    float dither = clean ? 0.2 : 0.5;
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * dither;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
@@ -641,29 +689,60 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
     found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = unpack(light[p]);
-    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
-    // Magenta/violet garbage the probes' memory held (green far under red and
-    // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
-    // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
-    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
-    // And the bluer kind of it (blue over 2.5x green and over red): left as
-    // a faint violet by the line above. The sky's light keeps green above
-    // 0.4x blue, sunsets keep blue low, so neither is touched.
-    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
-    if (chroma_scrub != 0) {
-        // Opt-in chromatic probe-garbage scrub (`RAFX_AMBIENT_CHROMA_SCRUB=1`):
-        // acid-green (> 2.5x max(r, b)) and electric-cyan (r < 0.35 * min(g, b))
-        // spikes left by unbuilt/stale screen probes on thin foliage edges.
-        // Daylight, blue sky, coastal/deep water tones, warm sunset/lamp light,
-        // and natural foliage bounce stay within these channel ratios.
-        if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
-        if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
+    float local_most = most;
+    if (clean) {
+        // Depth-aware 3x3 local despeckle for sparse screen-probe fireflies on shadowed skin.
+        float3 n_sum = 0.0;
+        float3 n_max_rgb = 0.0;
+        float n_w = 0.0;
+        float n_max_w = 0.0;
+        float min_l = 1e9;
+        float max_l = 0.0;
+        float z_tol = 0.03 * max(c.z, 1e-4);
+        [unroll]
+        for (int dy = -1; dy <= 1; dy++) {
+            [unroll]
+            for (int dx = -1; dx <= 1; dx++) {
+                int nx = int(gtid.x) + dx;
+                int ny = int(gtid.y) + dy;
+                if (nx >= 0 && nx < 8 && ny >= 0 && ny < 8) {
+                    float nz = tile_z[ny][nx];
+                    if (nz > 0.0 && abs(nz - c.z) <= z_tol) {
+                        float3 nw = tile_was[ny][nx];
+                        float nl = dot(nw, LUMA);
+                        n_sum += nw;
+                        n_w += 1.0;
+                        min_l = min(min_l, nl);
+                        if (nl >= max_l) {
+                            max_l = nl;
+                            n_max_rgb = nw;
+                            n_max_w = 1.0;
+                        }
+                    }
+                }
+            }
+        }
+        if (n_w >= 3.0) {
+            float3 wins_avg = (n_sum - n_max_rgb * n_max_w) / max(n_w - n_max_w, 1.0);
+            float3 full_avg = n_sum / n_w;
+            // Only suppress probe stipple/fireflies on dim shadowed neighborhoods;
+            // bright sunlit surfaces keep full dynamic range and `most` ceiling.
+            float wins_l = dot(wins_avg, LUMA);
+            float shadow_w = saturate((0.30 - wins_l) / 0.18);
+            float ratio = max_l / max(min_l, 0.002);
+            if (shadow_w > 0.0 && ratio > 1.35) {
+                float blend = saturate((ratio - 1.35) * 0.65) * shadow_w;
+                float avg_l = dot(full_avg, LUMA);
+                float cur_l = dot(was, LUMA);
+                float3 target = cur_l > avg_l ? wins_avg : full_avg;
+                was = lerp(was, target, blend);
+                local_most = min(most, lerp(most, 1.5, blend));
+            }
+        }
     }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
+    float top = max(dot(found, LUMA) * local_most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
     // Never under `least` times the estimate (1 without rays; the band's with them).
@@ -1119,6 +1198,21 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     true
 }
 
+/// Returns `true` when `place`/`gather` need to run for `(depth_ptr, depth_size)`.
+/// Non-zero `(depth_ptr, depth_size)` pairs already gathered on the same
+/// command list are skipped until invalidated by `Role::Radiance` or `reset()`.
+pub(crate) fn should_gather(last: &mut Option<(u64, [u32; 2])>, depth_ptr: u64, depth_size: [u32; 2]) -> bool {
+    if depth_ptr == 0 {
+        return true;
+    }
+    let key = (depth_ptr, depth_size);
+    if *last == Some(key) {
+        return false;
+    }
+    *last = Some(key);
+    true
+}
+
 /// After the title's program of that role, in `list` with the program's view
 /// heap set. Replaces the list's compute root signature and pipeline; false
 /// if it recorded nothing.
@@ -1170,7 +1264,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[MOST] = most.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
-    words[12] = u32::from(chroma_scrub());
+    words[12] = u32::from(chroma_scrub()) | (u32::from(!crate::pipeline::rays_found() && clean_was()) << 1);
     words[LEAST] = least.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
@@ -1189,27 +1283,31 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             l.Dispatch(x, y, z);
             uav_barrier(l);
         };
+        let gather_points = || {
+            if list.needs_ambient_gather(views.depth.ptr, views.depth_size) {
+                run(&pass.place, 8, 9, 1);
+                run(&pass.gather, 20, 45, 1);
+                GATHERED.store(true, Ordering::Relaxed);
+            }
+        };
         match role {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
+                list.invalidate_ambient_gather();
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
-                    GATHERED.store(true, Ordering::Relaxed);
+                    gather_points();
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                GATHERED.store(true, Ordering::Relaxed);
+                gather_points();
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
@@ -1938,5 +2036,241 @@ mod tests {
             ran += 1;
         }
         assert!(ran > 0, "no D3D12 device available for ambient chroma test");
+    }
+
+    #[test]
+    fn clean_was_switch_defaults_on_and_disables_cleanly() {
+        use std::ffi::OsStr;
+        let s = OsStr::new;
+        assert!(clean_was_for(None));
+        assert!(clean_was_for(Some(s("1"))));
+        assert!(!clean_was_for(Some(s("0"))));
+        assert!(!clean_was_for(Some(s("off"))));
+    }
+
+    fn run_clean_was_4px(row: &[[f32; 3]; 4], depths: &[f32; 4], found_level: f32) -> (usize, Vec<(String, Vec<[f32; 3]>)>) {
+        use crate::host::transition;
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+        };
+
+        let mut ran = 0;
+        let mut results = Vec::new();
+        for (label, software) in [("hardware", false), ("warp", true)] {
+            let Some(mut harness) = WarpHarness::on(software) else {
+                eprintln!("no {label} D3D12 device; skipped");
+                continue;
+            };
+            let pass = make(&harness.device, |bytes| Some(harness.default_uav(bytes)))
+                .expect("ambient passes build");
+
+            // SAFETY: self-contained WARP/hardware D3D12 resources, copied and waited cleanly.
+            unsafe {
+                let make_buf = |heap_type, bytes, state| {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        state, None, &mut res,
+                    ).unwrap();
+                    res.unwrap()
+                };
+                let make_tex = |format, flags| {
+                    let mut res: Option<ID3D12Resource> = None;
+                    harness.device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST, None, &mut res,
+                    ).unwrap();
+                    res.unwrap()
+                };
+
+                let light = make_tex(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                let depth = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+                let up_light = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_depth = make_buf(D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_cells = make_buf(D3D12_HEAP_TYPE_UPLOAD, CELL_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_points = make_buf(D3D12_HEAP_TYPE_UPLOAD, POINT_BYTES, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let readback = make_buf(D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                let mut ptr = std::ptr::null_mut();
+                up_light.Map(0, None, Some(&mut ptr)).unwrap();
+                for (i, rgb) in row.iter().enumerate() {
+                    ptr.cast::<u32>().add(i).write(pack_rgb9e5(*rgb));
+                }
+                up_light.Unmap(0, None);
+
+                up_depth.Map(0, None, Some(&mut ptr)).unwrap();
+                for (i, z) in depths.iter().enumerate() {
+                    ptr.cast::<f32>().add(i).write(*z);
+                }
+                up_depth.Unmap(0, None);
+
+                up_cells.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, CELL_BYTES as usize);
+                std::ptr::copy_nonoverlapping([found_level, found_level, found_level, 1.0].as_ptr(), ptr.cast::<f32>().add((CELLS as usize) * 4), 4);
+                up_cells.Unmap(0, None);
+
+                up_points.Map(0, None, Some(&mut ptr)).unwrap();
+                let floats = ptr.cast::<f32>();
+                for i in 0..(POINT_BYTES / 16) as usize {
+                    std::ptr::copy_nonoverlapping([0.0f32, 0.0, 0.0, found_level].as_ptr(), floats.add(i * 4), 4);
+                }
+                up_points.Unmap(0, None);
+
+                let heap: ID3D12DescriptorHeap = harness.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                }).unwrap();
+                let step = harness.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let cpu0 = heap.GetCPUDescriptorHandleForHeapStart();
+                let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + step };
+                harness.device.CreateShaderResourceView(&depth, None, cpu0);
+                harness.device.CreateUnorderedAccessView(&light, None::<&ID3D12Resource>, None, cpu1);
+                let gpu0 = heap.GetGPUDescriptorHandleForHeapStart();
+                let gpu1 = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + step as u64 };
+
+                let placed = |resource: &ID3D12Resource, format| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format, Width: 4, Height: 1, Depth: 1, RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let sub = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(resource),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+
+                let l = &harness.list;
+                l.CopyTextureRegion(&sub(&depth), 0, 0, 0, &placed(&up_depth, DXGI_FORMAT_R32_FLOAT), None);
+                l.CopyTextureRegion(&sub(&light), 0, 0, 0, &placed(&up_light, DXGI_FORMAT_R32_UINT), None);
+                l.CopyBufferRegion(&pass.cells, 0, &up_cells, 0, CELL_BYTES);
+                l.CopyBufferRegion(&pass.points, 0, &up_points, 0, POINT_BYTES);
+                crate::barstat::rb(l, &[
+                    transition(&depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    transition(&light, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&pass.cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    transition(&pass.points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+                let mut words = [0u32; WORDS];
+                words[0] = 1.0f32.to_bits();
+                words[1] = 0.0f32.to_bits();
+                words[2] = 0.0f32.to_bits();
+                words[3] = 0.6f32.to_bits();
+                words[4] = 0.1f32.to_bits();
+                words[5] = 0.45f32.to_bits();
+                words[6] = 4;
+                words[7] = 1;
+                words[8] = 0.04f32.to_bits();
+                words[9] = 4.0f32.to_bits();
+                words[10] = 0.0f32.to_bits();
+                words[11] = 0.0f32.to_bits();
+                words[12] = 2; // bit 1: clean_was
+                words[LEAST] = 1.0f32.to_bits();
+
+                l.SetDescriptorHeaps(&[Some(heap.clone())]);
+                l.SetComputeRootSignature(&pass.root);
+                l.SetPipelineState(&pass.raise);
+                l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
+                l.SetComputeRootDescriptorTable(1, gpu0);
+                l.SetComputeRootDescriptorTable(2, gpu1);
+                l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+
+                crate::barstat::rb(l, &[transition(&light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                l.CopyTextureRegion(&placed(&readback, DXGI_FORMAT_R32_UINT), 0, 0, 0, &sub(&light), None);
+                harness.submit_and_wait();
+
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let got = std::slice::from_raw_parts(ptr.cast::<u32>(), 4);
+                let decoded = (0..4).map(|i| unpack_rgb9e5(got[i])).collect();
+                readback.Unmap(0, None);
+                results.push((label.to_owned(), decoded));
+            }
+            ran += 1;
+        }
+        (ran, results)
+    }
+
+    #[test]
+    fn raise_clean_was_suppresses_stipple_spikes_without_depth_bleed_on_hardware_and_warp() {
+        // pixel 0,1,2 share skin depth (1.0): pixel 1 has a bright warm stipple spike (0.72, 0.45, 0.25)
+        // while pixels 0 and 2 are dim shadowed probes (0.04, 0.03, 0.02).
+        // pixel 3 sits far behind in background depth (8.0) and is bright (0.9, 0.9, 0.9);
+        // it must neither leak onto pixel 2 nor be dimmed by pixels 0..2.
+        let row = [
+            [0.04f32, 0.03, 0.02],
+            [0.72, 0.45, 0.25],
+            [0.04, 0.03, 0.02],
+            [0.90, 0.90, 0.90],
+        ];
+        let depths = [1.0f32, 1.0, 1.0, 8.0];
+        let (ran, results) = run_clean_was_4px(&row, &depths, 0.05);
+        assert!(ran > 0, "no D3D12 device available for clean_was test");
+        for (label, out) in results {
+            let spike_out = out[1];
+            let bg_out = out[3];
+            assert!(spike_out[0] < 0.15, "{label}: spike should be strongly damped, got {spike_out:?}");
+            assert!((bg_out[0] - 0.20).abs() < 0.01, "{label}: background capped cleanly at most=4*0.05 without skin bleed, got {bg_out:?}");
+        }
+    }
+
+    #[test]
+    fn raise_clean_was_preserves_bright_sunlit_contrast_on_hardware_and_warp() {
+        // Bright sunlit surfaces sharing depth (bed sheet / wall transition) have ratio > 1.35
+        // while neighborhood base is already bright (> 0.30); clean_was must not blotch or clamp to 1.5x.
+        let row = [
+            [0.45f32, 0.45, 0.45],
+            [1.60, 1.60, 1.60],
+            [0.45, 0.45, 0.45],
+            [1.60, 1.60, 1.60],
+        ];
+        let depths = [2.0f32, 2.0, 2.0, 2.0];
+        let (ran, results) = run_clean_was_4px(&row, &depths, 0.45);
+        assert!(ran > 0, "no D3D12 device available for clean_was sunlit test");
+        for (label, out) in results {
+            assert!(out[1][0] > 1.40, "{label}: bright sunlit peak must not be clamped to 1.5x, got {:?}", out[1]);
+            assert!((out[0][0] - 0.45).abs() < 0.02, "{label}: sunlit base preserved, got {:?}", out[0]);
+        }
+    }
+
+    #[test]
+    fn should_gather_deduplicates_matching_depth_until_invalidated_or_changed() {
+        let mut last = None;
+        assert!(should_gather(&mut last, 0, [1280, 720]));
+        assert_eq!(last, None);
+        assert!(should_gather(&mut last, 0x1000, [1280, 720]));
+        assert!(!should_gather(&mut last, 0x1000, [1280, 720]));
+        assert!(should_gather(&mut last, 0x2000, [1280, 720]));
+        assert!(!should_gather(&mut last, 0x2000, [1280, 720]));
+        assert!(should_gather(&mut last, 0x2000, [1920, 1080]));
+        last = None;
+        assert!(should_gather(&mut last, 0x2000, [1920, 1080]));
     }
 }

@@ -13,6 +13,7 @@ pub enum Tab {
     Play = 0,
     Precompile = 1,
     Downloads = 2,
+    Beta = 3,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -27,8 +28,20 @@ impl HardwareInfo {
         self.vram_bytes >> 20
     }
 
+    pub fn is_six_gb_vram(&self) -> bool {
+        self.vram_bytes > 0 && self.vram_bytes <= (6800 << 20)
+    }
+
     pub fn is_eight_gb(&self) -> bool {
         self.vram_bytes > 0 && self.vram_bytes <= (9000 << 20)
+    }
+
+    pub fn is_high_vram(&self) -> bool {
+        self.vram_bytes > (9000 << 20)
+    }
+
+    pub fn is_constrained_ram(&self) -> bool {
+        self.ram_gb.is_some_and(|gb| gb <= 20)
     }
 
     pub fn is_gtx_legacy(&self) -> bool {
@@ -42,44 +55,123 @@ impl HardwareInfo {
         up.contains("AMD") || up.contains("RADEON")
     }
 
+    pub fn is_intel_gpu(&self) -> bool {
+        let up = self.adapter_name.to_ascii_uppercase();
+        up.contains("INTEL") || up.contains("ARC")
+    }
+
+    /// Tensor-core NVIDIA GPUs (RTX 20+) can run DLSS. GTX 16xx, AMD, and Intel cannot.
+    /// Empty adapter name (unknown host before detection) keeps defaults active until probed.
+    pub fn supports_dlss(&self) -> bool {
+        if self.adapter_name.is_empty() {
+            return true;
+        }
+        rafx_hle::streamline::rtx_generation(&self.adapter_name).is_some()
+    }
+
+    /// Native DLSS Frame Generation requires Ada (RTX 40+) or newer workstation/Blackwell cards.
+    pub fn supports_dlss_fg(&self) -> bool {
+        if self.adapter_name.is_empty() {
+            return true;
+        }
+        rafx_hle::streamline::dlss_framegen_card(&self.adapter_name)
+    }
+
+    /// RTX 20 and 30 consumer GPUs have no native DLSS FG, though FSR 3 (with DLSS) or MFG Unlocker work.
+    pub fn supports_rtx_20_30_fg(&self) -> bool {
+        rafx_hle::streamline::rtx_generation(&self.adapter_name)
+            .is_some_and(|(series, workstation)| !workstation && matches!(series, 20 | 30))
+    }
+
+    /// FSR 3 Frame Generation only attaches when DLSS upscaling is active (RTX cards).
+    pub fn supports_fsr3_fg(&self) -> bool {
+        self.supports_dlss()
+    }
+
+    /// Static hint for DXR 1.1 hardware ray tracing; `play.rs` also verifies at launch via DX12.
+    pub fn supports_hw_rt(&self) -> bool {
+        if self.adapter_name.is_empty() {
+            return true;
+        }
+        if rafx_hle::streamline::rtx_generation(&self.adapter_name).is_some() {
+            return true;
+        }
+        let up = self.adapter_name.to_ascii_uppercase();
+        if up.contains("GTX ") || self.is_gtx_legacy() {
+            return false;
+        }
+        if self.is_amd_gpu() {
+            return up.contains("RX 6") || up.contains("RX 7") || up.contains("RX 8") || up.contains("RX 9");
+        }
+        self.is_intel_gpu() && up.contains("ARC")
+    }
+
+    pub fn supports_blackwell_mfg(&self) -> bool {
+        rafx_hle::streamline::rtx_generation(&self.adapter_name)
+            .is_some_and(|(series, _)| series >= 50)
+    }
+
+    pub fn supports_rebar_bios(&self) -> bool {
+        if self.adapter_name.is_empty() {
+            return true;
+        }
+        let up = self.adapter_name.to_ascii_uppercase();
+        !(up.contains("GTX ") || up.contains("RTX 20"))
+    }
+
     pub fn advice(&self) -> Option<String> {
-        let low_ram = self.ram_gb.is_some_and(|g| g <= 16);
+        let low_ram = self.is_constrained_ram();
         let ram_note = if low_ram {
-            " · 16 GB RAM: mantenha pagefile automático do Windows ativo"
+            " · <=20 GB RAM: RAM Trim ativo (mantenha pagefile automático do Windows)"
         } else {
             ""
         };
         if self.is_gtx_legacy() {
             return Some(format!(
-                "Aviso: {} não tem Mesh Shaders (mínimo RTX 20 ou RX 6000+){ram_note}",
+                "Aviso: {} não tem Mesh Shaders (mínimo GTX 16/RTX 20 ou RX 6000+){ram_note}",
                 self.adapter_name
             ));
         }
         if self.vram_bytes > 0 && self.vram_mb() < 2048 {
             return Some(format!(
-                "Vídeo integrado ({} MB VRAM): faltam Mesh Shaders/Barycentrics (pode abrir tela preta/cinza aqui){ram_note}",
+                "Vídeo integrado ({} MB VRAM): apenas diagnóstico/menus (sem Mesh Shaders completos){ram_note}",
                 self.vram_mb()
             ));
         }
-        if self.is_amd_gpu() && self.vram_mb() >= 2048 {
+        if !self.supports_dlss() && self.vram_mb() >= 2048 {
+            let mode = if self.is_six_gb_vram() {
+                "Modo Lite (6 GB) + Series S + 30 FPS"
+            } else {
+                "Equilibrado + Upscaler Nativo + CAS"
+            };
+            let rebar = if !self.supports_rebar_bios() {
+                " · Sem ReBAR na BIOS (normal nesta placa)"
+            } else {
+                ""
+            };
             return Some(format!(
-                "AMD Radeon detectada: use DLSS Off + Frame Gen Off + CAS + Modo Lite/Equilibrado{ram_note}"
+                "GPU sem DLSS detectada: usando escala nativa do jogo ({mode}){rebar}{ram_note}"
             ));
         }
-        if self.vram_bytes > 0 && self.vram_mb() <= 6600 {
+        if self.is_six_gb_vram() {
             return Some(format!(
-                "GPU 6 GB detectada: recomendamos o Modo Lite (6 GB / 16 GB) + 30 FPS Real{ram_note}"
+                "GPU 6 GB detectada: orçamento automático de VRAM + Modo Lite (30 FPS Real){ram_note}"
+            ));
+        }
+        if self.is_eight_gb() {
+            return Some(format!(
+                "GPU 8 GB detectada: recomendado Series S 1080p + Text. Médio + DLSS Quality (clique 'Auto' para atualizar){ram_note}"
             ));
         }
         if low_ram {
-            return Some("16 GB RAM detectados: mantenha o arquivo de paginação (pagefile) automático no Windows".to_owned());
+            return Some("<=20 GB RAM detectados: RAM Trim Soft ativo + mantenha o pagefile automático no Windows".to_owned());
         }
         None
     }
 
     pub fn summary(&self) -> String {
         let gpu = if self.adapter_name.is_empty() {
-            "GPU Host".to_owned()
+            "Detectando GPU...".to_owned()
         } else {
             self.adapter_name.clone()
         };
@@ -87,12 +179,12 @@ impl HardwareInfo {
             .ram_gb
             .map_or_else(|| "? GB RAM".to_owned(), |g| format!("{g} GB RAM"));
         if self.vram_bytes > 0 {
-            let profile = if self.vram_mb() <= 6600 {
-                "Recomendado: Modo Lite / Series S"
+            let profile = if self.is_six_gb_vram() {
+                "Auto: Modo Lite (6 GB)"
             } else if self.is_eight_gb() {
-                "Auto: Series S + 16 MiB Pool"
+                "Auto: Equilibrado / Series S"
             } else {
-                "Auto: Series X + 30 FPS Real"
+                "Auto: Series X / Qualidade"
             };
             format!("{gpu} · {} MB VRAM · {ram} ({profile})", self.vram_mb())
         } else {
@@ -202,6 +294,8 @@ impl LauncherConfig {
         let take = |map: &mut BTreeMap<String, String>, key: &str| map.remove(key);
 
         let _ = take(&mut map, "RAFX_MENU_ULTRA");
+        let _ = take(&mut map, "RAFX_MENU_S_RES");
+        let _ = take(&mut map, "RAFX_MENU_S_OUT");
         let _ = take(&mut map, crate::play::SETTINGS_VERSION_KEY);
         if let Some(v) = take(&mut map, "RAFX_MENU_CONSOLE")
             && matches!(v.as_str(), "series-s" | "series-x")
@@ -209,7 +303,7 @@ impl LauncherConfig {
             cfg.console = v;
         }
         if let Some(v) = take(&mut map, "RAFX_MENU_PRESET")
-            && matches!(v.as_str(), "custom" | "lite" | "ultra")
+            && matches!(v.as_str(), "custom" | "lite" | "medium" | "high" | "ultra")
         {
             cfg.preset = v;
         }
@@ -270,6 +364,7 @@ impl LauncherConfig {
         if let Some(v) = take(&mut map, "RAFX_PROMPTS") {
             cfg.prompts = v;
         }
+        map.retain(|_, v| !v.is_empty());
         cfg.extra = map;
 
         for (k, v) in parse_kv(launcher_text) {
@@ -298,6 +393,20 @@ impl LauncherConfig {
         );
         out.insert("RAFX_MENU_FPS".to_owned(), self.fps.clone());
         out.insert("RAFX_MENU_RES".to_owned(), self.res.clone());
+        if self.console == "series-s" && self.dlss != "off" {
+            let s_res = match self.dlss.as_str() {
+                "quality" | "dlaa" => "720",
+                "balanced" => "626",
+                "ultra-performance" | "ultraperformance" => "360",
+                _ => "540",
+            };
+            out.insert("RAFX_MENU_S_RES".to_owned(), s_res.to_owned());
+            match self.res.as_str() {
+                "1440" => drop(out.insert("RAFX_MENU_S_OUT".to_owned(), "1440".to_owned())),
+                "4k" => drop(out.insert("RAFX_MENU_S_OUT".to_owned(), "4k".to_owned())),
+                _ => {}
+            }
+        }
         out.insert("RAFX_MENU_DLSS".to_owned(), self.dlss.clone());
         out.insert("RAFX_DLSS_PRESET".to_owned(), self.dlss_preset.clone());
         out.insert("RAFX_MENU_FRAMEGEN".to_owned(), self.framegen.clone());
@@ -352,7 +461,24 @@ impl LauncherConfig {
         )
     }
 
+    /// Build an automatic recommended configuration tailored to the detected GPU and RAM.
+    pub fn recommended_for_hw(hw: &HardwareInfo) -> Self {
+        let mut cfg = Self::default();
+        if hw.is_six_gb_vram() {
+            cfg.apply_preset_for_hw("lite", hw);
+        } else if hw.is_high_vram() && hw.supports_hw_rt() {
+            cfg.apply_preset_for_hw("high", hw);
+        } else {
+            cfg.apply_preset_for_hw("medium", hw);
+        }
+        cfg
+    }
+
     pub fn apply_preset(&mut self, preset: &str) {
+        self.apply_preset_for_hw(preset, &HardwareInfo::default());
+    }
+
+    pub fn apply_preset_for_hw(&mut self, preset: &str, hw: &HardwareInfo) {
         for stale in [
             "RAFX_VRAM_BUDGET_MB",
             "RAFX_CARD_ROOM_FOR_TARGETS_MB",
@@ -363,11 +489,25 @@ impl LauncherConfig {
             "RAFX_MEMORY_CARD_MB",
             "RAFX_MENU_S_RES",
             "RAFX_MENU_S_OUT",
+            "RAFX_THIN",
+            "RAFX_ASYNC_SUBMIT",
+            "RAFX_SUBMIT_SPLIT",
+            "RAFX_PIPELINE_WAIT_ALL",
+            "RAFX_PIPELINE_WAIT_MS",
+            "RAFX_PIPELINE_COMPUTE_WAIT_MS",
+            "RAFX_PIPELINE_ASKED_WORKERS",
+            "RAFX_PIPELINE_KEEP_FREE",
+            "RAFX_COMPUTE_KEEP",
+            "RAFX_SCREEN_WAIT_MS",
+            "RAFX_SCREEN_WAIT_ONCE",
+            "RAFX_HELD_FRAME_MS",
+            "RAFX_EARLY_TEXTURES_MS",
         ] {
             self.extra.remove(stale);
         }
         self.preset = preset.to_owned();
-        let keep_off = self.dlss == "off";
+        let has_dlss = hw.supports_dlss();
+        let keep_off = !has_dlss || self.dlss == "off";
         match preset {
             "lite" => {
                 self.console = "series-s".to_owned();
@@ -380,7 +520,70 @@ impl LauncherConfig {
                 // Keep default indirect lighting (0.8 + air) so indoor probes do not break into tile blocks.
                 self.ambient.clear();
                 self.texture_quality = "half".to_owned();
-                self.sharpen = "0.5".to_owned();
+                self.sharpen = if has_dlss { "0.5" } else { "0" }.to_owned();
+                self.face_fix = true;
+            }
+            "medium" => {
+                self.console = if hw.is_high_vram() { "series-x" } else { "series-s" }.to_owned();
+                self.fps = "30".to_owned();
+                self.res = if hw.is_six_gb_vram() || hw.is_eight_gb() {
+                    "1080to1440"
+                } else {
+                    "1440"
+                }
+                .to_owned();
+                self.dlss = if keep_off { "off" } else { "quality" }.to_owned();
+                self.framegen = if !hw.adapter_name.is_empty() && !hw.is_eight_gb() && hw.supports_dlss_fg() {
+                    "2".to_owned()
+                } else {
+                    "0".to_owned()
+                };
+                self.fg_type = "auto".to_owned();
+                self.framegen_ready = false;
+                self.rt = "off".to_owned();
+                self.ambient.clear();
+                self.texture_quality = if hw.is_six_gb_vram() {
+                    "half"
+                } else {
+                    "medium"
+                }
+                .to_owned();
+                self.sharpen = if has_dlss { "0.5" } else { "0" }.to_owned();
+                self.face_fix = true;
+            }
+            "high" => {
+                self.console = if hw.is_six_gb_vram() { "series-s" } else { "series-x" }.to_owned();
+                self.fps = "30".to_owned();
+                self.res = if hw.is_six_gb_vram() || hw.is_eight_gb() {
+                    "1080to1440"
+                } else {
+                    "1440"
+                }
+                .to_owned();
+                self.dlss = if keep_off { "off" } else { "quality" }.to_owned();
+                self.framegen = if !hw.adapter_name.is_empty() && !hw.is_eight_gb() && hw.supports_dlss_fg() {
+                    "2".to_owned()
+                } else {
+                    "0".to_owned()
+                };
+                self.fg_type = "auto".to_owned();
+                self.framegen_ready = false;
+                self.rt = if hw.is_high_vram() && hw.supports_hw_rt() {
+                    "hardware"
+                } else {
+                    "off"
+                }
+                .to_owned();
+                self.ambient.clear();
+                self.texture_quality = if hw.is_six_gb_vram() {
+                    "half"
+                } else if hw.is_eight_gb() {
+                    "medium"
+                } else {
+                    "full"
+                }
+                .to_owned();
+                self.sharpen = if has_dlss { "0.5" } else { "0" }.to_owned();
                 self.face_fix = true;
             }
             "ultra" => {
@@ -391,21 +594,96 @@ impl LauncherConfig {
                 self.framegen = "0".to_owned();
                 self.framegen_ready = false;
                 self.rt = "off".to_owned();
-                self.ambient = "0".to_owned();
+                self.ambient.clear();
                 self.texture_quality = "low".to_owned();
+                self.sharpen = "0".to_owned();
                 self.face_fix = true;
             }
             _ => {
-                self.console = "auto".to_owned();
+                self.console = if hw.is_eight_gb() { "series-s" } else { "auto" }.to_owned();
                 self.fps = "30".to_owned();
-                self.res = "1440".to_owned();
+                self.res = if hw.is_eight_gb() { "1080to1440" } else { "1440" }.to_owned();
                 self.dlss = if keep_off { "off" } else { "quality" }.to_owned();
+                if hw.is_eight_gb() {
+                    self.framegen = "0".to_owned();
+                    self.framegen_ready = false;
+                }
                 self.rt = "off".to_owned();
                 self.ambient.clear();
                 self.texture_quality.clear();
+                self.sharpen = if has_dlss { "0.5" } else { "0" }.to_owned();
                 self.face_fix = true;
             }
         }
+        self.adapt_to_hardware(hw);
+    }
+
+    /// Sanitizes settings that the detected GPU physically cannot execute or that are known to
+    /// starve 6 GB VRAM cards, while keeping all compatible user choices intact. Returns true if anything changed.
+    pub fn adapt_to_hardware(&mut self, hw: &HardwareInfo) -> bool {
+        let mut changed = false;
+        if hw.is_six_gb_vram()
+            && let Some(val) = self.extra.get("RAFX_VRAM_BUDGET_MB").and_then(|v| v.trim().parse::<u64>().ok())
+            && val >= (hw.vram_mb().saturating_mul(85) / 100)
+        {
+            self.extra.remove("RAFX_VRAM_BUDGET_MB");
+            changed = true;
+        }
+        if !hw.adapter_name.is_empty() {
+            if !hw.supports_dlss() {
+                if self.dlss != "off" {
+                    self.dlss = "off".to_owned();
+                    changed = true;
+                }
+                if !self.dlss_preset.is_empty() {
+                    self.dlss_preset.clear();
+                    changed = true;
+                }
+                if !self.sharpen.is_empty() && self.sharpen != "0" {
+                    self.sharpen = "0".to_owned();
+                    changed = true;
+                }
+                if self.fg_type != "fsr4" {
+                    if self.framegen != "0" {
+                        self.framegen = "0".to_owned();
+                        changed = true;
+                    }
+                    if self.framegen_ready {
+                        self.framegen_ready = false;
+                        changed = true;
+                    }
+                    if self.fg_type != "auto" {
+                        self.fg_type = "auto".to_owned();
+                        changed = true;
+                    }
+                }
+            } else if !hw.supports_dlss_fg() {
+                if self.fg_type == "dlss" {
+                    self.fg_type = "auto".to_owned();
+                    changed = true;
+                }
+                if !hw.supports_rtx_20_30_fg() && self.framegen != "0" && self.fg_type == "auto" {
+                    self.framegen = "0".to_owned();
+                    changed = true;
+                }
+                if matches!(self.framegen.as_str(), "3" | "4" | "5" | "6") && self.fg_type != "dlss" {
+                    self.framegen = "2".to_owned();
+                    changed = true;
+                }
+            } else if !hw.supports_blackwell_mfg() && matches!(self.framegen.as_str(), "3" | "4" | "5" | "6") {
+                self.framegen = "2".to_owned();
+                changed = true;
+            }
+            if !hw.supports_hw_rt() && self.rt == "hardware" {
+                self.rt = "off".to_owned();
+                changed = true;
+            }
+        }
+        if self.rt == "off" && self.ambient == "0" {
+            self.ambient.clear();
+            changed = true;
+        }
+        changed
     }
 
     pub fn build_play_args(&self, skip_first_start_preload: bool) -> Vec<String> {
@@ -466,7 +744,7 @@ impl LauncherConfig {
     }
 }
 
-fn parse_kv(text: &str) -> Vec<(String, String)> {
+pub(super) fn parse_kv(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| {
             let trimmed = line.trim();
@@ -752,12 +1030,14 @@ pub fn inspect_sdks(exe_dir: &Path, hw: &HardwareInfo) -> SdkStatus {
     let fsr_candidates = [
         home.join("amd-fidelityfx"),
         exe_dir.join("fidelityfx"),
+        exe_dir.join("amd-sdk").join("FidelityFX").join("bin"),
         exe_dir.join("amd-sdk"),
         exe_dir.to_path_buf(),
     ];
-    let fsr_installed = fsr_candidates
-        .iter()
-        .any(|d| d.join("amd_fidelityfx_dx12.dll").is_file());
+    let fsr_installed = fsr_candidates.iter().any(|d| {
+        d.join("amd_fidelityfx_loader_dx12.dll").is_file()
+            && d.join("amd_fidelityfx_framegeneration_dx12.dll").is_file()
+    });
 
     let mfg_installed = home.join("mfg-unlocker").join("MFGUnlocker.dll").is_file();
     let up = hw.adapter_name.to_ascii_uppercase();
@@ -878,7 +1158,7 @@ mod tests {
         assert!(!cfg.extra.contains_key("RAFX_VRAM_BUDGET_MB"));
 
         let saved = cfg.to_settings_text();
-        assert!(saved.contains("RAFX_MENU_SETTINGS_VERSION=2"));
+        assert!(saved.contains("RAFX_MENU_SETTINGS_VERSION=3"));
         assert!(!saved.contains("RAFX_HDR="));
         assert!(!saved.contains("RAFX_AMBIENT="));
 
@@ -899,5 +1179,119 @@ mod tests {
         assert_eq!(reloaded.preset, "lite");
         assert_eq!(reloaded.texture_quality, "half");
         assert!(!reloaded.extra.contains_key("RAFX_MENU_SETTINGS_VERSION"));
+        let with_empty_thin = LauncherConfig::from_files("RAFX_THIN=\r\nRAFX_CUSTOM_TEST=42\r\n", "");
+        assert!(!with_empty_thin.extra.contains_key("RAFX_THIN"));
+        assert_eq!(with_empty_thin.extra.get("RAFX_CUSTOM_TEST").map(String::as_str), Some("42"));
+    }
+
+    #[test]
+    fn gpu_capability_detection_and_sanitization_respect_user_choices() {
+        let gtx1660s = HardwareInfo {
+            adapter_name: "NVIDIA GeForce GTX 1660 SUPER".to_owned(),
+            vram_bytes: 5966 << 20,
+            ram_gb: Some(16),
+        };
+        assert!(gtx1660s.is_six_gb_vram());
+        assert!(gtx1660s.is_eight_gb());
+        assert!(gtx1660s.is_constrained_ram());
+        assert!(!gtx1660s.is_gtx_legacy());
+        assert!(!gtx1660s.supports_dlss());
+        assert!(!gtx1660s.supports_dlss_fg());
+        assert!(!gtx1660s.supports_hw_rt());
+        assert!(!gtx1660s.supports_rebar_bios());
+
+        let mut cfg = LauncherConfig {
+            console: "series-x".to_owned(),
+            fps: "45".to_owned(),
+            res: "1440".to_owned(),
+            dlss: "performance".to_owned(),
+            dlss_preset: "k".to_owned(),
+            framegen: "2".to_owned(),
+            rt: "hardware".to_owned(),
+            ambient: "0".to_owned(),
+            texture_quality: "medium".to_owned(),
+            sharpen: "0.5".to_owned(),
+            ..Default::default()
+        };
+        cfg.extra.insert("RAFX_VRAM_BUDGET_MB".to_owned(), "5632".to_owned());
+
+        assert!(cfg.adapt_to_hardware(&gtx1660s));
+        // Hardware limits enforced:
+        assert_eq!(cfg.dlss, "off");
+        assert_eq!(cfg.dlss_preset, "");
+        assert_eq!(cfg.framegen, "0");
+        assert_eq!(cfg.rt, "off");
+        assert_eq!(cfg.sharpen, "0");
+        assert!(!cfg.extra.contains_key("RAFX_VRAM_BUDGET_MB"));
+        assert_eq!(cfg.ambient, "");
+        // Compatible user choices stay untouched:
+        assert_eq!(cfg.console, "series-x");
+        assert_eq!(cfg.fps, "45");
+        assert_eq!(cfg.res, "1440");
+        assert_eq!(cfg.texture_quality, "medium");
+
+        let rec_gtx = LauncherConfig::recommended_for_hw(&gtx1660s);
+        assert_eq!(rec_gtx.preset, "lite");
+        assert_eq!(rec_gtx.dlss, "off");
+        assert_eq!(rec_gtx.texture_quality, "half");
+
+        let rtx5060ti_16 = HardwareInfo {
+            adapter_name: "NVIDIA GeForce RTX 5060 Ti".to_owned(),
+            vram_bytes: 16384 << 20,
+            ram_gb: Some(32),
+        };
+        assert!(rtx5060ti_16.supports_dlss());
+        assert!(rtx5060ti_16.supports_dlss_fg());
+        assert!(rtx5060ti_16.supports_hw_rt());
+        assert!(rtx5060ti_16.supports_blackwell_mfg());
+        assert!(rtx5060ti_16.supports_rebar_bios());
+        let rec_rtx50 = LauncherConfig::recommended_for_hw(&rtx5060ti_16);
+        assert_eq!(rec_rtx50.preset, "high");
+        assert_eq!(rec_rtx50.console, "series-x");
+        assert_eq!(rec_rtx50.dlss, "quality");
+        assert_eq!(rec_rtx50.framegen, "2");
+        assert_eq!(rec_rtx50.rt, "hardware");
+        assert_eq!(rec_rtx50.texture_quality, "full");
+
+        let rx7800 = HardwareInfo {
+            adapter_name: "AMD Radeon RX 7800 XT".to_owned(),
+            vram_bytes: 16384 << 20,
+            ram_gb: Some(32),
+        };
+        assert!(!rx7800.supports_dlss());
+        assert!(rx7800.supports_hw_rt());
+        assert!(rx7800.supports_rebar_bios());
+        let rec_amd = LauncherConfig::recommended_for_hw(&rx7800);
+        assert_eq!(rec_amd.preset, "high");
+        assert_eq!(rec_amd.dlss, "off");
+        assert_eq!(rec_amd.framegen, "0");
+        assert_eq!(rec_amd.rt, "hardware");
+
+        let rtx5060ti_8 = HardwareInfo {
+            adapter_name: "NVIDIA GeForce RTX 5060 Ti".to_owned(),
+            vram_bytes: 8192 << 20,
+            ram_gb: Some(32),
+        };
+        let rec_8 = LauncherConfig::recommended_for_hw(&rtx5060ti_8);
+        assert_eq!(rec_8.preset, "medium");
+        assert_eq!(rec_8.console, "series-s");
+        assert_eq!(rec_8.res, "1080to1440");
+        assert_eq!(rec_8.dlss, "quality");
+        assert_eq!(rec_8.framegen, "0");
+        assert_eq!(rec_8.texture_quality, "medium");
+        assert_eq!(rec_8.sharpen, "0.5");
+        assert!(!rec_8.to_settings_text().contains("RAFX_MENU_S_OUT="));
+
+        let mut rec_8_1440 = rec_8.clone();
+        rec_8_1440.res = "1440".to_owned();
+        assert!(rec_8_1440.to_settings_text().contains("RAFX_MENU_S_OUT=1440"));
+
+        let mut custom_8 = rec_8;
+        custom_8.framegen = "2".to_owned();
+        custom_8.framegen_ready = true;
+        custom_8.apply_preset_for_hw("custom", &rtx5060ti_8);
+        assert_eq!(custom_8.framegen, "0");
+        assert!(!custom_8.framegen_ready);
+        assert_eq!(custom_8.res, "1080to1440");
     }
 }

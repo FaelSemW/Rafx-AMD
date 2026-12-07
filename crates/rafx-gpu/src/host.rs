@@ -1914,6 +1914,29 @@ mod planned_budget_tests {
     }
 }
 
+/// Official NVIDIA Resizable BAR (`GPU_UPLOAD`) only shipped on RTX 30+ (Ampere and newer);
+/// GTX (Turing/Pascal) and RTX 20 cards do not expose a BIOS ReBAR switch, so showing a
+/// "turn it on in the BIOS" banner on those GPUs only confuses the player.
+fn supports_rebar_in_bios(adapter_name: &str) -> bool {
+    let up = adapter_name.to_ascii_uppercase();
+    !(up.contains("GTX ") || up.contains("RTX 20"))
+}
+
+#[cfg(test)]
+mod rebar_notice_tests {
+    use super::supports_rebar_in_bios;
+
+    #[test]
+    fn skips_bios_rebar_prompt_only_on_pre_rebar_geforce() {
+        assert!(!supports_rebar_in_bios("NVIDIA GeForce GTX 1660 SUPER"));
+        assert!(!supports_rebar_in_bios("NVIDIA GeForce GTX 1060 6GB"));
+        assert!(!supports_rebar_in_bios("NVIDIA GeForce RTX 2060"));
+        assert!(supports_rebar_in_bios("NVIDIA GeForce RTX 3060 Ti"));
+        assert!(supports_rebar_in_bios("NVIDIA GeForce RTX 5060 Ti"));
+        assert!(supports_rebar_in_bios("AMD Radeon RX 7800 XT"));
+    }
+}
+
 /// The host if it has been made (never makes it).
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|h| h.as_ref())
@@ -2839,6 +2862,9 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the title's draws and dispatches
     /// recorded since the pipeline of `pipeline_meter` was bound.
     pipeline_cmds: AtomicU32,
+    /// Last `(depth.ptr, depth_size)` that ran `ambient`'s `place`/`gather`
+    /// passes on this list since `reset()` or `Role::Radiance`.
+    ambient_gathered: Mutex<Option<(u64, [u32; 2])>>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -9141,6 +9167,7 @@ impl Host {
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 pipeline_cmds: AtomicU32::new(0),
+                ambient_gathered: Mutex::new(None),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -13200,6 +13227,7 @@ impl HostList {
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.invalidate_ambient_gather();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -13297,6 +13325,19 @@ impl HostList {
     /// See [`HostList::changed_something`].
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Whether `ambient`'s `place`/`gather` should run for `(depth_ptr, depth_size)`
+    /// in the current recording of this list.
+    pub(crate) fn needs_ambient_gather(&self, depth_ptr: u64, depth_size: [u32; 2]) -> bool {
+        let mut last = self.ambient_gathered.lock().unwrap_or_else(|e| e.into_inner());
+        crate::ambient::should_gather(&mut last, depth_ptr, depth_size)
+    }
+
+    /// Invalidates cached `ambient` depth gather state on this list (`reset` or
+    /// `Role::Radiance`).
+    pub(crate) fn invalidate_ambient_gather(&self) {
+        *self.ambient_gathered.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// A title call that may record into the list (all but indirect
@@ -20779,7 +20820,6 @@ impl Host {
     }
 
     /// The adapter's name and whether DXGI says it is a software one.
-    #[cfg(test)]
     pub(crate) fn adapter_name(&self) -> Option<(String, bool)> {
         // SAFETY: a plain DXGI query.
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
@@ -21026,7 +21066,13 @@ impl Host {
                 tracing::warn!(
                     "the CPU cannot map the card's memory: Resizable BAR is off in the BIOS (or Windows or the driver is too old for GPU upload heaps); slower, and less tested"
                 );
-                crate::start_notice::add(&["Resizable BAR is off: turn it on in the BIOS", "(Above 4G Decoding and Re-Size BAR) for speed", ""]);
+                if self.adapter_name().is_none_or(|(name, _)| supports_rebar_in_bios(&name)) {
+                    crate::start_notice::add(&[
+                        "Resizable BAR is off: turn it on in the BIOS",
+                        "(Above 4G Decoding and Re-Size BAR) for speed",
+                        "",
+                    ]);
+                }
             }
             supported
         })

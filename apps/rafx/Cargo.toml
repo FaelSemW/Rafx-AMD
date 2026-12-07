@@ -18,10 +18,14 @@ rafx-formats.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
+zlib-rs.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 # The settings file written beside itself, then put in its place (`play::write_whole`).
 tempfile.workspace = true
+
+[build-dependencies]
+zlib-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # The main monitor's size, for the output size's default (`native_1440p::size`), and the Win32 GUI launcher.

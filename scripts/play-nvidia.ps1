@@ -1,4 +1,4 @@
-# Starts your own copy of the title on Rafx with the settings tested on an RTX 4070 SUPER (Series X profile,
+﻿# Starts your own copy of the title on Rafx with the settings tested on an RTX 4070 SUPER (Series X profile,
 # 2560x1440 output, DLSS Quality when NVIDIA Streamline is set up).
 #
 #   .\scripts\play-nvidia.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
@@ -149,26 +149,38 @@ $settings = @{
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (foxhound 0.2.0-pre.4,
     # from its PR #13); the layer's threads a frame waits for above normal priority (foxhound 0.2.0-pre.3). As `rafx play`.
     RAFX_TEXSPK_PASS_MS = '8'; RAFX_PASSES_HOT = '1'; RAFX_HELPER_PRIORITY = '1'
-    # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    RAFX_AMBIENT = '0.8'
+    # Light without the title's ray tracing: single-bounce ambient, local glass/phone/TV reflections, DLSS plane order
+    RAFX_AMBIENT = '0.8'; RAFX_AMBIENT_ONCE = '1'; RAFX_AMBIENT_SPECULAR = '1'
+    RAFX_AMBIENT_SPECULAR_BOUND = '1'; RAFX_AMBIENT_CHROMA_SCRUB = '1'
+    RAFX_DLSS_PLANES_ORDER = '1'
     # Pixel programs keep the console's early depth test
     RAFX_EARLY_DEPTH = '1'
     # Leave out heat haze only so face relocation (`02384a60fda6f2d0`) stays active and prevents pixelated faces.
     RAFX_LEAVE_OUT = '731a39171b568298'
     RAFX_CHARACTER_WAIT = '1'
     RAFX_PIPELINE_WAIT_ALL = '0'
-    RAFX_PIPELINE_WAIT_MS = '24'
-    RAFX_EARLY_TEXTURES_MS = '24'
+    RAFX_PIPELINE_WAIT_MS = '60'
+    RAFX_PIPELINE_COMPUTE_WAIT_MS = '250'
+    RAFX_SCREEN_WAIT_MS = '600'
+    RAFX_SCREEN_WAIT_ONCE = '1'
+    RAFX_HELD_FRAME_MS = '2500'
+    RAFX_PIPELINE_ASKED_WORKERS = '2'
+    RAFX_PIPELINE_KEEP_FREE = '1'
+    RAFX_COMPUTE_KEEP = '1'
+    RAFX_EARLY_TEXTURES_MS = '12'
     # Pipelines the title makes are written down, so `rafx warm` can make them ahead
     RAFX_PIPELINE_BOOK = '1'
     # Fewer makers on 16 GiB hosts reduce shader-build peak memory; `-More` can override.
-    # Pipelines the library cannot hold are made again every start. The wait stays at 500 ms: at 50 ms a pass
-    # a face needs is dropped.
     RAFX_PIPELINE_WORKERS = $pipelineWorkers
-    # Memory stack (skornuta): unused texture slots given back, old allocators taken anew, small buffers packed
+    # Memory stack & CPU submission / due-frame optimizations matching `play.rs`
     RAFX_SLOT_EVICT = '1'
     RAFX_ALLOCATOR_TRIM = '1'
     RAFX_BUDGET_PACK = '1'
+    RAFX_PACK_SMALL = '1'
+    RAFX_SPARE_SCALE = '1'
+    RAFX_TEX_PARK_LESS_SETTLE = '1'
+    RAFX_DUE_INDEX = '1'
+    RAFX_SUBMIT_SPLIT = '2'
     # (Not RAFX_WAIT_RESIDENT, RAFX_AHEAD_CARD_PCT, RAFX_BUFFERS_KEPT or RAFX_AHEAD_NORMAL any more:
     # `rafx play` does not set them, and a player's GPU hang after 25 minutes had them on, #205.)
 }
@@ -265,8 +277,9 @@ else { $settings.RAFX_FRAME_INTERVAL_MS = ([math]::Round(1000 / $fpsWanted, 3)).
 $asked = @{}   # switches the F1 menu or -More set: play mode's defaults never replace them
 foreach ($k in $menu.Keys) {
     if ($k -like 'RAFX_MENU_*') { continue }
+    if ($k -eq 'RAFX_THIN' -and -not $menu[$k]) { continue }
     $asked[$k] = $true
-    if ($k -eq 'RAFX_TEXTURE_ROOM_PERCENT') { $settings.Remove('RAFX_FRAMEGEN_ROOM_RESERVE') }
+    if ($k -eq 'RAFX_TEXTURE_ROOM_PERCENT' -and $menu[$k]) { $settings.Remove('RAFX_FRAMEGEN_ROOM_RESERVE') }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
 }
 # F1's RAY TRACING row, as rafx.exe play does it (play.rs): one of the two switches, over older

@@ -55,6 +55,9 @@ pub(crate) struct Pending {
     /// A skinned mesh ([`GraphicsState::skinned`]): a person's skin, hair,
     /// or body, waited for like a pass over the screen ([`character_wait`]).
     character: bool,
+    /// Alpha-blended / translucent pass ([`GraphicsState::blended`]): glass,
+    /// overlays, phone/TV glass, or UI decals that turn opaque/missing if dropped.
+    blended: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
@@ -363,6 +366,7 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let character = character_wait() && graphics.as_ref().is_some_and(|g| g.skinned());
+        let blended = graphics.as_ref().is_some_and(|g| g.blended());
         if character {
             let n = CHARACTERS.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
@@ -374,6 +378,7 @@ impl Pending {
         Pending {
             screen,
             character,
+            blended,
             scene_input,
             left_out,
             long,
@@ -411,7 +416,7 @@ impl Pending {
     /// Whether it goes to the screen list and waits up to the screen's
     /// budget.
     fn waits_as_screen(&self) -> bool {
-        (self.screen || self.character || (self.graphics.is_some() && wait_all())) && screens_first()
+        (self.screen || self.character || self.blended || (self.graphics.is_some() && wait_all())) && screens_first()
     }
 
     fn make(&self) {
@@ -679,25 +684,41 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.retry_waits() {
             if big_aside(p) {
                 dropped(p, frame);
-            } else if p.graphics.is_none() && compute_waits() && compute_room(frame) {
-                // Made here, or waited for while a worker makes it: that
-                // worker runs at the title's priority meanwhile ([`boost`]).
-                // (The dispatch's thread waits on the build's lock, and a
-                // worker at the lowest priority behind a title that keeps
-                // every core busy kept it there for seconds.)
-                let began = Instant::now();
-                if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
-                    boost(p, true);
+            } else if p.graphics.is_none() && compute_waits() {
+                let budget = if p.scene_input {
+                    compute_waits_most().max(screen_budget())
+                } else {
+                    compute_waits_most()
+                };
+                let left = reserve_compute_wait(frame, budget, held_room());
+                if !left.is_zero() {
+                    let began = Instant::now();
+                    if p.waiters.fetch_add(1, Ordering::SeqCst) == 0 {
+                        boost(p, true);
+                    }
+                    if inline_compute() || !workers() {
+                        p.make();
+                    } else {
+                        if waited_first()
+                            && p.queue_state.load(Ordering::Relaxed) == REQUESTED
+                            && !p.expedited.load(Ordering::Relaxed)
+                        {
+                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).expedite(p);
+                        }
+                        let _ = wait_for_pipeline(p, began, left);
+                    }
+                    if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
+                        boost(p, false);
+                    }
+                    let waited = began.elapsed().min(left);
+                    if crate::bench::on() {
+                        crate::bench::PIPELINE_WAITS.record(waited, p.made.get().is_some_and(Option::is_some));
+                    }
+                    release_compute_wait(frame, left, waited, budget);
                 }
-                p.make();
-                if p.waiters.fetch_sub(1, Ordering::SeqCst) == 1 && p.made.get().is_none() {
-                    boost(p, false);
+                if p.made.get().is_none() {
+                    dropped(p, frame);
                 }
-                let waited = began.elapsed();
-                if crate::bench::on() {
-                    crate::bench::PIPELINE_WAITS.record(waited, p.made.get().is_some_and(Option::is_some));
-                }
-                compute_spent(frame, waited);
             } else {
                 let frame = crate::frame::current();
                 wait(p, frame);
@@ -848,9 +869,10 @@ fn compute_waits_most() -> Duration {
     })
 }
 
-/// The frame [`compute_spent`] counts for, and what its dispatches waited
-/// for their compute pipelines so far.
+/// The frame [`reserve_compute_wait`] counts for, and what its dispatches
+/// reserved or spent waiting for their compute pipelines so far.
 static COMPUTE_SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+static COMPUTE_EXHAUSTED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// A delayed request or completion must leave a newer frame's budget intact.
 fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Duration> {
@@ -860,33 +882,64 @@ fn time_for_frame(spent: &mut (u64, Duration), frame: u64) -> Option<&mut Durati
     (spent.0 == frame).then_some(&mut spent.1)
 }
 
-/// Whether a dispatch of `frame` may still wait for its compute pipeline
-/// until it is made: after completed waits reach [`compute_waits_most`]
-/// (`RAFX_PIPELINE_COMPUTE_WAIT_MS`, 3000), later dispatches use the ordinary
-/// budget. An inline call can still run over the remaining time. On a first
-/// run, with nothing in the pipeline library,
-/// one frame of the prologue met dozens of compute programs and made them
-/// one after the other for over 30 s; the title's own watchdog ends the game
-/// when its frames stop that long (the access violation at
-/// `+0x23cf683`, #1031, #1428).
-fn compute_room(frame: u64) -> bool {
-    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    time_for_frame(&mut spent, frame).is_some_and(|time| *time < compute_waits_most())
+/// Reserves compute wait budget for `frame` on entry (`shared = true`) so multiple
+/// recording threads (`RAFX_THIN`) cannot compile/wait in parallel beyond `budget`
+/// or `RAFX_HELD_FRAME_MS`.
+fn reserve_compute_wait(frame: u64, budget: Duration, room: Option<Duration>) -> Duration {
+    reserve_compute_wait_in(&COMPUTE_SPENT, frame, budget, room)
 }
 
-/// `took` was waited by a dispatch of `frame` for its compute pipeline.
-fn compute_spent(frame: u64, took: Duration) {
-    let mut spent = COMPUTE_SPENT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(time) = time_for_frame(&mut spent, frame) else { return };
-    *time += took;
-    if *time >= compute_waits_most() && *time - took < compute_waits_most() {
-        tracing::info!(frame, waited_ms = time.as_millis() as u64, "compute pipelines: this frame waited its most for them; the rest are made by the workers");
+fn reserve_compute_wait_in(
+    spent_lock: &Mutex<(u64, Duration)>,
+    frame: u64,
+    budget: Duration,
+    room: Option<Duration>,
+) -> Duration {
+    if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
+        return Duration::ZERO;
+    }
+    let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+    reserve_wait(&mut spent, frame, budget, room, true)
+}
+
+/// Returns unused reserved compute wait budget when the worker finishes early.
+fn release_compute_wait(frame: u64, left: Duration, waited: Duration, budget: Duration) {
+    release_compute_wait_in(&COMPUTE_SPENT, &COMPUTE_EXHAUSTED_FRAME, frame, left, waited, budget);
+}
+
+fn release_compute_wait_in(
+    spent_lock: &Mutex<(u64, Duration)>,
+    logged_frame: &AtomicU64,
+    frame: u64,
+    left: Duration,
+    waited: Duration,
+    budget: Duration,
+) {
+    let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if spent.0 != frame {
+        return;
+    }
+    spent.1 = spent.1.saturating_sub(left.saturating_sub(waited));
+    if spent.1 >= budget && logged_frame.swap(frame, Ordering::Relaxed) != frame {
+        tracing::info!(
+            frame,
+            waited_ms = spent.1.as_millis() as u64,
+            "compute pipelines: this frame waited its most for them; the rest are made by the workers"
+        );
     }
 }
 
 fn compute_waits() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RAFX_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
+}
+
+/// Opt-in synchronous inline compute build (`RAFX_PIPELINE_COMPUTE_INLINE=1`).
+/// Off by default so boosted workers build cold compute PSOs without stalling
+/// recording threads past the frame's budget on slow cold compiles (e.g. AMD DX12).
+fn inline_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RAFX_PIPELINE_COMPUTE_INLINE").is_some_and(|v| v == "1"))
 }
 
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
@@ -1353,7 +1406,7 @@ fn has_fallback(p: &Pending) -> bool {
 }
 
 fn has_fallback_with(p: &Pending, wait_all: bool) -> bool {
-    p.graphics.is_some() && !p.screen && !p.character && !wait_all
+    p.graphics.is_some() && !p.screen && !p.character && !p.blended && !wait_all
 }
 
 /// The most `p`'s draws wait for it in the whole run (`None`: no cap):
@@ -2434,6 +2487,29 @@ mod tests {
     }
 
     #[test]
+    fn compute_wait_reservation_prevents_parallel_overshoot_and_honors_held_room() {
+        let spent = Mutex::new((u64::MAX, Duration::ZERO));
+        let logged = AtomicU64::new(u64::MAX);
+        let budget = Duration::from_millis(250);
+
+        let first = reserve_compute_wait_in(&spent, 10, budget, Some(Duration::from_millis(1000)));
+        assert_eq!(first, budget);
+        // Second concurrent thread on the same frame cannot stack another full budget.
+        assert_eq!(
+            reserve_compute_wait_in(&spent, 10, budget, Some(Duration::from_millis(1000))),
+            Duration::ZERO
+        );
+        // Finishing early returns unused budget for subsequent dispatches in the frame.
+        release_compute_wait_in(&spent, &logged, 10, first, Duration::from_millis(50), budget);
+        let second = reserve_compute_wait_in(&spent, 10, budget, Some(Duration::from_millis(1000)));
+        assert_eq!(second, Duration::from_millis(200));
+
+        // Exhausting the frame's held-frame budget stops new compute waits immediately.
+        assert_eq!(reserve_compute_wait_in(&spent, 11, budget, Some(Duration::ZERO)), Duration::ZERO);
+        assert_eq!(reserve_compute_wait_in(&spent, 11, budget, Some(Duration::from_millis(90))), Duration::from_millis(90));
+    }
+
+    #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
         assert_eq!(worker_count(None, 24), 18);
@@ -2812,10 +2888,10 @@ mod tests {
 
         assert!(!super::super::library::wanted_early(&p.key));
         let r = ready(&p);
-        if compute_waits() {
-            // A compute pipeline is made on the asking thread (#243,
-            // `RAFX_PIPELINE_COMPUTE_WAIT`, on by default): nothing waits
-            // for the next launch.
+        if compute_waits() && inline_compute() {
+            // Inline compute builds on the asking thread are opt-in
+            // (`RAFX_PIPELINE_COMPUTE_INLINE=1`): otherwise workers build within
+            // the frame's compute wait budget without stalling recording threads.
             assert!(p.made.get().is_some());
             return;
         }
@@ -3343,6 +3419,9 @@ mod tests {
         let mut character = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa5"], false, 3);
         character.character = true;
         assert!(!has_fallback_with(&character, false));
+        let mut blended = of_shaders(&["aaaaaaaaaaaaaaa1", "aaaaaaaaaaaaaaa6"], false, 3);
+        blended.blended = true;
+        assert!(!has_fallback_with(&blended, false));
 
         let ms = |ms| Some(Duration::from_millis(ms));
         assert_eq!(once_cap_for(None, ms(100), true), ms(100));

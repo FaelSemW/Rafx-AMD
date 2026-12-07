@@ -47,8 +47,12 @@ const FETCH_FSR: &str = include_str!("../../../scripts/get-amd-fsr.ps1");
 /// `scripts\get-d3d12.ps1`, run by Windows PowerShell.
 const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 
-/// The two AMD files FSR 3 frame generation loads.
-const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
+/// The three AMD files FSR 3/4 upscaling and frame generation load.
+const FSR_FILES: [&str; 3] = [
+    "amd_fidelityfx_loader_dx12.dll",
+    "amd_fidelityfx_upscaler_dx12.dll",
+    "amd_fidelityfx_framegeneration_dx12.dll",
+];
 
 /// The settings the title is started with (`scripts\play-nvidia.ps1` has
 /// the same, with what each is for).
@@ -105,13 +109,14 @@ const SETTINGS: &[(&str, &str)] = &[
     // thread's asking 27.5 ms a frame against 30.1, flicker counts the same.
     ("RAFX_ASK_JOIN_COST", "1"),
     // The card-side hashes of copies share one buffer instead of 64 KiB each (196 MB -> 4 MB).
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("RAFX_PACK_SMALL", "1"),
-    // The card copies, the heaps' wait and the sending go to a second thread (mode 2 keeps the
-    // submissions on the line's thread in the cases that could send one wrong frame): 5.5-7.5 ms
-    // a frame off the busiest thread, 15.3-16.6 fps against 15.0 on the full route.
-    // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
-    // ("RAFX_SUBMIT_SPLIT", "2"),
+    ("RAFX_PACK_SMALL", "1"),
+    // Scale idle texture block pool against DXGI budget and avoid double-subtracting FG park reserve.
+    ("RAFX_SPARE_SCALE", "1"),
+    ("RAFX_TEX_PARK_LESS_SETTLE", "1"),
+    // Index queued texture slots by due frame instead of linearly scanning 25k-33k entries under mutex.
+    ("RAFX_DUE_INDEX", "1"),
+    // Prepare and send GPU submissions across threads (mode 2 fixes mode 1's four frame-ordering races).
+    ("RAFX_SUBMIT_SPLIT", "2"),
     // USER TEST BUILD 2026-12-01: off while the rainbow-texture fault is bisected.
     // ("RAFX_OFF_LINE", "1"),
     ("RAFX_MAP_THREADS", "1"),
@@ -154,14 +159,25 @@ const SETTINGS: &[(&str, &str)] = &[
     ("RAFX_SPANS_QUICK", "1"),
     ("RAFX_SYNC_FINE", "1"),
     ("RAFX_HEAP_SYNC_AT_SUBMIT", "1"),
-    // Light without the title's ray tracing
+    // Light and reflections without the title's ray tracing
     ("RAFX_AMBIENT", "0.8"),
+    // Keep indirect diffuse estimate single-bounce so white rooms, beds, and sunlit doorways do not blow out.
+    ("RAFX_AMBIENT_ONCE", "1"),
     ("RAFX_AMBIENT_AIR", "1"),
-    // (RAFX_AMBIENT_SPECULAR off: its stand-in reflections took garbage colours, whole
-    // vehicles green or purple, 2026-11-28; F1 REFLECTION ESTIMATE turns it on)
+    // Replace raw sky-cubemap misses on indoor glass, phone, and TV screens with local scene radiance.
+    ("RAFX_AMBIENT_SPECULAR", "1"),
+    ("RAFX_AMBIENT_SPECULAR_BOUND", "1"),
+    // Scrub acid-green and electric-cyan stale probe spikes on foliage/edges.
+    ("RAFX_AMBIENT_CHROMA_SCRUB", "1"),
+    // Pass near/far planes to DLSS in true camera order for crisp lit depth reconstruction.
+    ("RAFX_DLSS_PLANES_ORDER", "1"),
     // Rays miss every node while the structure builder is off (no garbage
     // light from unbuilt structures: purple/magenta plants)
     ("RAFX_BVH_MISS", "1"),
+    // Skip BVH-only RT compute passes (skinning/hair/probe-BVH/vbuffer) and primary gather copy while BVH builder is off.
+    // `DeadRtPolicy` automatically turns both off whenever `RAFX_HW_RT=1` or `RAFX_BVH_BUILDER=1`.
+    ("RAFX_RT_SKIP_DEAD", "1"),
+    ("RAFX_RT_SKIP_GATHER_COPY", "1"),
     // NaN and infinity in written colours become 0 (no black blobs spread
     // by blur and the temporal upscaler)
     ("RAFX_NAN_SCRUB", "1"),
@@ -169,13 +185,21 @@ const SETTINGS: &[(&str, &str)] = &[
     ("RAFX_EARLY_DEPTH", "1"),
     // Leave out heat haze only so face relocation (`02384a60fda6f2d0`) stays active and prevents pixelated/broken faces.
     ("RAFX_LEAVE_OUT", "731a39171b568298"),
-    // Block on character skin/hair/body PSOs so skinned characters never appear invisible or textureless.
+    // Wait for character, translucent/alpha (`blended`), and screen PSOs (`WAIT_ALL=0`) so NPC heads
+    // never lose colour, translucent materials/phone/TV stay intact, and heavy scene/compute PSO
+    // compiles on cold drivers (e.g. AMD DX12) cannot freeze frames at <1 FPS.
     ("RAFX_CHARACTER_WAIT", "1"),
-    // Cap non-character unknown PSO waits (24 ms) instead of blocking 10s per frame (eliminates 1 FPS stalls).
     ("RAFX_PIPELINE_WAIT_ALL", "0"),
-    ("RAFX_PIPELINE_WAIT_MS", "24"),
-    // Give early texture uploads extra headroom per frame so faces and characters load crisp mips.
-    ("RAFX_EARLY_TEXTURES_MS", "24"),
+    ("RAFX_PIPELINE_WAIT_MS", "60"),
+    ("RAFX_PIPELINE_COMPUTE_WAIT_MS", "250"),
+    ("RAFX_SCREEN_WAIT_MS", "600"),
+    ("RAFX_SCREEN_WAIT_ONCE", "1"),
+    ("RAFX_HELD_FRAME_MS", "2500"),
+    ("RAFX_PIPELINE_ASKED_WORKERS", "2"),
+    ("RAFX_PIPELINE_KEEP_FREE", "1"),
+    ("RAFX_COMPUTE_KEEP", "1"),
+    // Match `draw.rs` 12 ms early texture window so synchronous checks do not stall draw submission.
+    ("RAFX_EARLY_TEXTURES_MS", "12"),
     // Pipelines the title makes are written down, for `rafx warm`
     ("RAFX_PIPELINE_BOOK", "1"),
     // Memory stack (skornuta): texture slots left unused are given back, old command allocators
@@ -256,6 +280,12 @@ const SETTINGS: &[(&str, &str)] = &[
     // report: largest free run 6,143 MB, then 1,863 MB). The window held whole for the load sends
     // those reservations elsewhere. Flights 2026-12-02: 4 runs, no "no room at first", picture clean.
     ("RAFX_DLSS_WINDOW_HOLD", "1"),
+    // Merge compatible back-to-back ExecuteIndirect calls to trim GPU & submission overhead.
+    ("RAFX_INDIRECT_MERGE", "1"),
+    // Detile uploaded texture subresources on GPU compute (falls back safely to CPU if unsupported).
+    ("RAFX_GPU_DETILE", "1"),
+    // Let other DirectStorage lanes advance when a head read exceeds free staging and release staging upon read.
+    ("RAFX_DSTORAGE_STAGING_NEXT", "1"),
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -312,6 +342,14 @@ impl HardwareProfile {
         Self { vram_bytes, ram_gb, adapter_name }
     }
 
+    fn vram_mb(&self) -> u64 {
+        self.vram_bytes >> 20
+    }
+
+    fn is_six_gb_vram(&self) -> bool {
+        self.vram_bytes > 0 && self.vram_bytes <= (6800 << 20)
+    }
+
     fn is_eight_gb_vram(&self) -> bool {
         self.vram_bytes > 0 && self.vram_bytes <= (9000 << 20)
     }
@@ -322,6 +360,24 @@ impl HardwareProfile {
 
     fn is_constrained_ram(&self) -> bool {
         self.ram_gb.is_some_and(|gb| gb <= LOW_RAM_GB)
+    }
+
+    fn supports_dlss(&self) -> bool {
+        self.adapter_name.is_empty() || rafx_hle::streamline::rtx_generation(&self.adapter_name).is_some()
+    }
+
+    fn supports_hw_rt_hint(&self) -> bool {
+        if self.adapter_name.is_empty() || rafx_hle::streamline::rtx_generation(&self.adapter_name).is_some() {
+            return true;
+        }
+        let up = self.adapter_name.to_ascii_uppercase();
+        if up.contains("GTX ") {
+            return false;
+        }
+        if up.contains("AMD") || up.contains("RADEON") {
+            return up.contains("RX 6") || up.contains("RX 7") || up.contains("RX 8") || up.contains("RX 9");
+        }
+        up.contains("ARC")
     }
 }
 
@@ -902,10 +958,10 @@ const ULTRA_OFF: &[&str] = &[
 const ULTRA_MEMORY: &[(&str, &str)] = &[("RAFX_VRAM_BUDGET_MB", "6144"), ("RAFX_MEMORY_CARD_MB", "1536")];
 /// ... and the passes it leaves out: heat haze only (keeps face relocation active).
 const ULTRA_LEAVE_OUT: &str = "731a39171b568298";
-/// Lite mode (weak-PC profile: 6 GB VRAM + 16 GB RAM): caps pools and render target reserves
-/// tightly so 6 GB cards keep texture uploads flowing while keeping faces fixed.
+/// Lite / 6 GB VRAM profile: caps pools and render target reserves tightly so 6 GB cards keep
+/// texture uploads flowing, without hardcoding `RAFX_VRAM_BUDGET_MB` (which would disable `host.rs`
+/// `small_card_headroom` `-512 MB` guard and spill VRAM over PCIe into system RAM).
 const LITE_MEMORY: &[(&str, &str)] = &[
-    ("RAFX_VRAM_BUDGET_MB", "5632"),
     ("RAFX_CARD_ROOM_FOR_TARGETS_MB", "768"),
     ("RAFX_TEXTURE_SOFT_MB", "1536"),
     ("RAFX_TEXTURE_KEEP_PERCENT", "68"),
@@ -946,7 +1002,7 @@ fn safe_start() -> bool {
 }
 
 /// The version of the settings file this build writes (`SETTINGS_VERSION_KEY`).
-pub(crate) const SETTINGS_VERSION: u32 = 2;
+pub(crate) const SETTINGS_VERSION: u32 = 3;
 /// A `RAFX_MENU_` name: kept in the file by the menu, never a switch of the run.
 pub(crate) const SETTINGS_VERSION_KEY: &str = "RAFX_MENU_SETTINGS_VERSION";
 /// The player's own choices, which the one-time question never offers to remove: the
@@ -1104,9 +1160,9 @@ fn ask_reset(gone: &[String]) -> bool {
         if gone.len() > 24 {
             text.push_str(&format!("    ... and {} more\n", gone.len() - 24));
         }
-        text.push_str(
-            "\nRecommended: remove these lines so the tested defaults apply. Your picture, texture quality, video memory limit, frame generation, controls and stats panel choices are kept, and your file as it was is saved as rafx-settings.txt.before-v2.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
-        );
+        text.push_str(&format!(
+            "\nRecommended: remove these lines so the tested defaults apply. Your picture, texture quality, video memory limit, frame generation, controls and stats panel choices are kept, and your file as it was is saved as rafx-settings.txt.before-v{SETTINGS_VERSION}.\n\nYes: use the recommended settings.\nNo: keep my lines as they are.\n\nYou are asked this once.",
+        ));
         let wide = |t: &str| t.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         let (text, caption) = (wide(&text), wide("Rafx: recommended settings"));
         // SAFETY: both strings are NUL-terminated and live through the call; no owner window.
@@ -1138,6 +1194,22 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     settings_for_hw(o, menu, streamline, &HardwareProfile::default())
 }
 
+fn eight_gb_or_default_room_percent(hw: &HardwareProfile, lite: bool, framegen: bool) -> &'static str {
+    if hw.is_eight_gb_vram() {
+        if hw.is_six_gb_vram() || lite {
+            "78"
+        } else if framegen {
+            "66"
+        } else {
+            "72"
+        }
+    } else if framegen {
+        "80"
+    } else {
+        "86"
+    }
+}
+
 fn settings_for_hw(
     o: &Play,
     menu: &[(String, String)],
@@ -1150,22 +1222,26 @@ fn settings_for_hw(
     let ultra = preset.map_or(saved(ULTRA) == Some("1"), |p| p == "ultra");
     let lite = !ultra && preset == Some("lite");
     let default_series_s = o.series_s || (!o.series_x && hw.is_eight_gb_vram());
-    let series_s = ultra || lite || saved("RAFX_MENU_CONSOLE").map_or(default_series_s, |c| c == "series-s");
+    let series_s = ultra || saved("RAFX_MENU_CONSOLE").map_or(default_series_s, |c| c == "series-s");
     let res = saved("RAFX_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
     let saved_dlss = saved("RAFX_MENU_DLSS").filter(|d| DLSS_MODES.contains(d));
+    let dlss_allowed = hw.supports_dlss();
     let mut dlss = saved_dlss.unwrap_or(&o.dlss);
     // Series S picture: the scene's size, which with DLSS on is its mode (the menu keeps the
     // two matched); not saved yet, it is the DLSS mode's. DLAA has none (`S_SIZES`): 720.
-    let s_res = (if ultra || lite { Some("540") } else { saved("RAFX_MENU_S_RES") })
+    let s_res = (if ultra { Some("540") } else { saved("RAFX_MENU_S_RES") })
         .and_then(|r| S_SIZES.iter().find(|(h, _)| *h == r))
         .or_else(|| S_SIZES.iter().find(|(_, m)| *m == dlss))
         .map_or("720", |(h, _)| *h);
     // Series S picture above 1920x1080 (needs DLSS, like the sizes above).
     let s_out = saved("RAFX_MENU_S_OUT").filter(|o| series_s && s_output_switches(Some(o)).is_some());
-    if ultra || (lite && saved_dlss != Some("off") && dlss != "off") {
-        // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files (or AMD with DLSS Off)
+    if ultra || (lite && saved_dlss.is_none() && dlss != "off") {
+        // DLSS's upscaling makes 960x540 the scene; without NVIDIA's files (or non-RTX cards)
         // the start falls back to the game's own internal upscaler.
         dlss = "performance";
+    }
+    if !dlss_allowed {
+        dlss = "off";
     }
     if series_s
         && dlss != "off"
@@ -1174,9 +1250,9 @@ fn settings_for_hw(
         dlss = *mode;
     }
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
-    let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
-    if let Some(saved) = saved("RAFX_MENU_FRAMEGEN") {
-        let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
+    let (mut framegen, mut times) = (if lite { false } else { o.framegen.is_some() }, o.framegen.unwrap_or(2));
+    if let Some(saved_fg) = saved("RAFX_MENU_FRAMEGEN") {
+        let n = saved_fg.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
         if let Some(n) = n.filter(|n| *n >= 2) {
             times = n;
@@ -1184,6 +1260,9 @@ fn settings_for_hw(
     }
     let fg_type = saved("RAFX_MENU_FG_TYPE").filter(|t| FG_TYPES.contains(t)).unwrap_or(&o.fg_type);
     let pc_fsr = fg_type == "fsr4";
+    if !dlss_allowed && !pc_fsr {
+        framegen = false;
+    }
     let fps = saved("RAFX_MENU_FPS")
         .and_then(|f| f.parse::<u32>().ok())
         .filter(|f| (1..=1000).contains(f))
@@ -1195,18 +1274,34 @@ fn settings_for_hw(
         set("RAFX_PAGE_BUFFERS", "3");
     }
     if hw.is_constrained_ram() {
+        set("RAFX_POOL_TRIM", "1");
         set("RAFX_LAZY_PHYSICAL", "1");
         set("RAFX_PRESSURE_PHYSICAL", "1");
+        set("RAFX_RAM_TRIM", "soft");
         set("RAFX_WINDOW_KB", "1024");
         set("RAFX_SEND_SPARE_MB", "64");
         set("RAFX_NO_WATCHDOG", "1");
+        set("RAFX_PIPELINE_ASKED_WORKERS", "1");
     }
     if hw.is_eight_gb_vram() {
+        set("RAFX_POOL_TRIM", "1");
+        set("RAFX_POOL_TRIM_CARD_MB", if hw.is_six_gb_vram() { "3584" } else { "4800" });
         set("RAFX_TEXTURE_BLOCK_MB", "16");
         set("RAFX_CARD_BUFFERS_MB", "512");
         set("RAFX_MEMORY_CARD_MB", "512");
-        set("RAFX_TEXTURE_SOFT_MB", "2048");
-        set("RAFX_TEXTURE_KEEP_PERCENT", "74");
+        set(
+            "RAFX_TEXTURE_SOFT_MB",
+            if framegen { "1280" } else { "1536" },
+        );
+        set("RAFX_TEXTURE_KEEP_PERCENT", "64");
+        set("RAFX_TEXTURE_ROOM_PERCENT", if framegen { "66" } else { "72" });
+        if !hw.is_six_gb_vram() {
+            set(
+                "RAFX_TEX_PARK_LESS_MB",
+                if framegen { "2300" } else { "1536" },
+            );
+        }
+        set("RAFX_TEXTURE_QUALITY", "medium");
         set("RAFX_WAIT_RESIDENT", "textures");
     } else if hw.is_sixteen_gb_vram() {
         set(
@@ -1214,6 +1309,12 @@ fn settings_for_hw(
             if hw.vram_bytes >= (14 << 30) { "6144" } else { "4096" },
         );
         set("RAFX_WAIT_RESIDENT", "textures");
+    }
+    if hw.is_six_gb_vram() || lite {
+        for (k, v) in LITE_MEMORY {
+            set(k, v);
+        }
+        set("RAFX_TEXTURE_QUALITY", "half");
     }
     if !series_s {
         match res {
@@ -1248,13 +1349,7 @@ fn settings_for_hw(
             // Frame generation takes 1.5 to 2 GB of the card's memory, which the layer
             // otherwise fills with textures: on from the start it is left a fifth of the
             // budget; ready but off, a little less is held back (tighter on 8 GB GPUs).
-            let room = if hw.is_eight_gb_vram() {
-                if framegen { "76" } else { "84" }
-            } else if framegen {
-                "80"
-            } else {
-                "86"
-            };
+            let room = eight_gb_or_default_room_percent(&hw, lite, framegen);
             set("RAFX_TEXTURE_ROOM_PERCENT", room);
             set("RAFX_FRAMEGEN_ROOM_RESERVE", "1");
             // On from the start: the textures placed while the world loads stop earlier
@@ -1266,8 +1361,8 @@ fn settings_for_hw(
             // Without Frame Gen swapchain hooks, proxy Present via Streamline so DLSS
             // releases retired scratch resources every frame.
             set("RAFX_STREAMLINE_PRESENT", "1");
-            if hw.is_eight_gb_vram() {
-                set("RAFX_TEXTURE_ROOM_PERCENT", "84");
+            if hw.is_eight_gb_vram() && !hw.is_six_gb_vram() && !lite {
+                set("RAFX_TEXTURE_ROOM_PERCENT", "72");
             }
         }
     }
@@ -1288,13 +1383,7 @@ fn settings_for_hw(
         let x = *framegen_x.get_or_insert(if framegen { times } else { 0 });
         set("RAFX_FRAMEGEN_X", &x.to_string());
         if !s.contains_key("RAFX_TEXTURE_ROOM_PERCENT") {
-            let room = if hw.is_eight_gb_vram() {
-                if framegen { "76" } else { "84" }
-            } else if framegen {
-                "80"
-            } else {
-                "86"
-            };
+            let room = eight_gb_or_default_room_percent(&hw, lite, framegen);
             s.insert("RAFX_TEXTURE_ROOM_PERCENT".to_owned(), room.to_owned());
             s.insert("RAFX_FRAMEGEN_ROOM_RESERVE".to_owned(), "1".to_owned());
         }
@@ -1302,7 +1391,12 @@ fn settings_for_hw(
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
     set("RAFX_FRAME_INTERVAL_US", &(1_000_000.0 / f64::from(fps)).round().to_string());
     for (k, v) in menu.iter().filter(|(k, _)| !k.starts_with("RAFX_MENU_")) {
-        if k == "RAFX_TEXTURE_ROOM_PERCENT" {
+        // Empty `RAFX_THIN=` from legacy settings files would disable thin lists & DLSS FG silently;
+        // explicit `RAFX_THIN=0` still disables them when asked.
+        if k == "RAFX_THIN" && v.is_empty() {
+            continue;
+        }
+        if k == "RAFX_TEXTURE_ROOM_PERCENT" && !v.is_empty() {
             s.remove("RAFX_FRAMEGEN_ROOM_RESERVE");
         }
         if v.is_empty() {
@@ -1329,43 +1423,88 @@ fn settings_for_hw(
         }
         s.insert(k.trim().to_owned(), v.trim().to_owned());
     }
-    if ultra || lite {
-        // Over the rows and `--set`: every expensive optional pass goes, keeping face relocation active.
-        // Lite keeps the light-weight indirect light estimate so indoor probes do not render as square blocks.
-        for k in ULTRA_OFF {
-            if lite && matches!(*k, "RAFX_AMBIENT" | "RAFX_AMBIENT_AIR") {
-                continue;
+    let cli_sets = |key: &str| o.more.iter().any(|m| m.split_once('=').is_some_and(|(mk, _)| mk.trim() == key));
+    // Streamline refuses Frame Generation without the submission line (`RAFX_THIN=1` or `RAFX_ASYNC_SUBMIT=1`);
+    // if disabled explicitly, release the FG VRAM reserve instead of shrinking texture budgets for nothing.
+    let submission_line_on =
+        s.get("RAFX_THIN").is_some_and(|v| v == "1") || s.get("RAFX_ASYNC_SUBMIT").is_some_and(|v| v == "1");
+    if s.contains_key("RAFX_FRAMEGEN_ROOM_RESERVE") && !submission_line_on {
+        s.remove("RAFX_FRAMEGEN_ROOM_RESERVE");
+        if !cli_sets("RAFX_TEX_PARK_LESS_MB") && saved("RAFX_TEX_PARK_LESS_MB").is_none() {
+            if hw.is_eight_gb_vram() && !hw.is_six_gb_vram() && !lite {
+                s.insert("RAFX_TEX_PARK_LESS_MB".to_owned(), "1536".to_owned());
+            } else {
+                s.remove("RAFX_TEX_PARK_LESS_MB");
             }
+        }
+        if !cli_sets("RAFX_TEXTURE_ROOM_PERCENT") && saved("RAFX_TEXTURE_ROOM_PERCENT").is_none() {
+            if hw.is_eight_gb_vram() {
+                let room = if hw.is_six_gb_vram() || lite { "78" } else { "72" };
+                s.insert("RAFX_TEXTURE_ROOM_PERCENT".to_owned(), room.to_owned());
+            } else {
+                s.remove("RAFX_TEXTURE_ROOM_PERCENT");
+            }
+        }
+        if hw.is_eight_gb_vram()
+            && !hw.is_six_gb_vram()
+            && !lite
+            && !cli_sets("RAFX_TEXTURE_SOFT_MB")
+            && saved("RAFX_TEXTURE_SOFT_MB").is_none()
+        {
+            s.insert("RAFX_TEXTURE_SOFT_MB".to_owned(), "1536".to_owned());
+        }
+        if hw.vram_bytes > 0 && dlss_on && !cli_sets("RAFX_STREAMLINE_PRESENT") {
+            s.insert("RAFX_STREAMLINE_PRESENT".to_owned(), "1".to_owned());
+        }
+    }
+    if hw.is_six_gb_vram()
+        && !cli_sets("RAFX_VRAM_BUDGET_MB")
+        && let Some(cap) = s.get("RAFX_VRAM_BUDGET_MB").and_then(|v| v.trim().parse::<u64>().ok())
+        && cap >= (hw.vram_mb().saturating_mul(85) / 100)
+    {
+        // Never bypass host's -512 MB small_card_headroom with a stale 5.1-6 GB cap on 6 GB cards.
+        s.remove("RAFX_VRAM_BUDGET_MB");
+    }
+    if !dlss_allowed && !pc_fsr {
+        for dead in ["RAFX_DLSS", "RAFX_DLSS_PRESET", "RAFX_SHARPEN", "RAFX_FRAMEGEN", "RAFX_FRAMEGEN_X", "RAFX_FSR_FRAMEGEN", "RAFX_FRAMEGEN_ROOM_RESERVE"] {
+            if !cli_sets(dead) {
+                s.remove(dead);
+            }
+        }
+    }
+    if !hw.supports_hw_rt_hint() && !cli_sets("RAFX_HW_RT") {
+        s.remove("RAFX_HW_RT");
+    }
+    if ultra {
+        // Over the rows and `--set`: every expensive optional pass goes, keeping face relocation active.
+        for k in ULTRA_OFF {
             s.remove(*k);
         }
         s.insert("RAFX_LEAVE_OUT".to_owned(), ULTRA_LEAVE_OUT.to_owned());
-        if lite {
-            // Lite overrides higher 8 GB caps while honouring explicit AUTO ("") or CLI `--set`.
-            for (k, v) in LITE_MEMORY {
-                if *k == "RAFX_VRAM_BUDGET_MB" && saved(k) == Some("") {
-                    continue;
-                }
-                if o.more.iter().any(|m| m.split_once('=').is_some_and(|(mk, _)| mk.trim() == *k)) {
-                    continue;
-                }
-                s.insert((*k).to_owned(), (*v).to_owned());
+        // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
+        // (A limit the player saved stays theirs: on a card of 32 GB ULTRA's 6 GB read as
+        // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, codeberg #10.)
+        for (k, v) in ULTRA_MEMORY {
+            // F1 writes AUTO as an empty value, distinct from an unsaved row.
+            if *k == "RAFX_VRAM_BUDGET_MB" && (saved(k) == Some("") || hw.is_six_gb_vram()) {
+                continue;
             }
-            s.entry("RAFX_TEXTURE_QUALITY".to_owned()).or_insert_with(|| "half".to_owned());
+            s.entry((*k).to_owned()).or_insert_with(|| (*v).to_owned());
+        }
+        s.remove("RAFX_FRAMEGEN");
+        s.remove("RAFX_FRAMEGEN_X");
+        s.remove("RAFX_FSR_FRAMEGEN");
+        s.remove("RAFX_FRAMEGEN_ROOM_RESERVE");
+    } else if lite {
+        // Respect user's explicit settings while ensuring heavy unrequested optional passes stay off in Lite.
+        if !cli_sets("RAFX_AMBIENT") && saved("RAFX_AMBIENT") == Some("0") {
+            s.insert("RAFX_AMBIENT".to_owned(), "0.8".to_owned());
+        }
+        if !dlss_allowed || saved("RAFX_MENU_FRAMEGEN").is_none() {
             s.remove("RAFX_FRAMEGEN");
             s.remove("RAFX_FRAMEGEN_X");
             s.remove("RAFX_FSR_FRAMEGEN");
             s.remove("RAFX_FRAMEGEN_ROOM_RESERVE");
-        } else {
-            // The memory it keeps under: 6 GB of the card, 12 GB of the PC.
-            // (A limit the player saved stays theirs: on a card of 32 GB ULTRA's 6 GB read as
-            // "VIDEO MEMORY FULL 6.0 OF 6.0" with nothing to change it, codeberg #10.)
-            for (k, v) in ULTRA_MEMORY {
-                // F1 writes AUTO as an empty value, distinct from an unsaved row.
-                if *k == "RAFX_VRAM_BUDGET_MB" && saved(k) == Some("") {
-                    continue;
-                }
-                s.entry((*k).to_owned()).or_insert_with(|| (*v).to_owned());
-            }
         }
     }
     // For the menu: what it shows as the current choices.
@@ -1483,6 +1622,21 @@ pub(crate) fn record_startup_error(error: &anyhow::Error) {
         Ok(log) => eprintln!("Log: {}", log.display()),
         Err(log_error) => eprintln!("Could not save the play log: {log_error:#}"),
     }
+}
+
+/// `scripts\get-nvidia-sdks.ps1`, run by Windows PowerShell.
+pub(crate) fn fetch_dlss_to(to: &Path) -> Result<()> {
+    fetch(to)
+}
+
+/// Runs the fetcher: AMD's FSR 3 files from AMD's GitHub into `to`.
+pub(crate) fn fetch_fsr_to(to: &Path) -> Result<()> {
+    fetch_fsr(to)
+}
+
+/// Runs the fetcher: MFG Unlocker into `to`.
+pub(crate) fn fetch_mfg_to(to: &Path) -> Result<()> {
+    fetch_mfg(to)
 }
 
 /// Runs the fetcher: NVIDIA's files from NVIDIA's GitHub into `to`.
@@ -1623,7 +1777,7 @@ fn fetch_fsr(to: &Path) -> Result<()> {
     let _ = std::fs::remove_file(&script);
     anyhow::ensure!(
         status.success() && has_fsr(to),
-        "AMD's files did not arrive (see above); the title runs without FSR 3 frame generation"
+        "AMD's files did not arrive (see above); the title runs without FSR upscaling / frame generation"
     );
     Ok(())
 }
@@ -2269,15 +2423,20 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         menu.retain(|(k, _)| !SAFE_START_LEAVES_OUT.contains(&k.as_str()));
         println!("Safe start (Shift held): resolution, ray tracing, preset, frame generation, texture quality and the video memory limit are the defaults for this start. Change them in F1.");
     }
+    let hw = HardwareProfile::probe();
     let picked = menu.iter().rev().find(|(k, _)| k == "RAFX_MENU_DLSS").map(|(_, v)| v.as_str());
-    let (planned, _) = settings(o, &menu, Some(Path::new(".")));
+    let (planned, _) = settings_for_hw(o, &menu, Some(Path::new(".")), &hw);
     let uses_pc_fsr = planned.get("RAFX_PC_FSR").is_some_and(|v| v == "1");
     if !uses_pc_fsr && planned.contains_key("RAFX_DLSS") && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
     let streamline = streamline_dir(&here);
-    let hw = HardwareProfile::probe();
     let (mut s, series_s) = settings_for_hw(o, &menu, streamline.as_deref(), &hw);
+    if s.get("RAFX_HW_RT").is_some_and(|v| v == "1") && !card_has_hardware_rt() {
+        println!("Hardware ray tracing (DXR 1.1) is not supported on {}; disabling RAFX_HW_RT.", hw.adapter_name);
+        s.remove("RAFX_HW_RT");
+        s.insert("RAFX_MENU_RT".to_owned(), "off".to_owned());
+    }
     if hw.vram_bytes > 0 || !hw.adapter_name.is_empty() {
         let vram_mb = hw.vram_bytes >> 20;
         let ram = hw.ram_gb.map_or_else(|| "?".to_owned(), |g| format!("{g} GB"));
@@ -2392,6 +2551,140 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     }
     keep_ram();
     Ok(Ready { exe, series_s, warmup_mark, preload_mark })
+}
+
+const PAGE_CACHE_PRIORITY_ARCHIVES: &[&str] = &[
+    "appdata0.rpf",
+    "shaders.rpf",
+    "script.rpf",
+    "common.rpf",
+    "data.rpf",
+];
+
+fn page_cache_budget_bytes(constrained_ram: bool, opt_out: Option<&str>) -> u64 {
+    if opt_out.is_some_and(|v| v.trim() == "0") {
+        return 0;
+    }
+    if constrained_ram { 128 << 20 } else { 384 << 20 }
+}
+
+fn page_cache_candidates(dir: &Path, max_file_bytes: u64, budget_bytes: u64) -> Vec<PathBuf> {
+    if budget_bytes == 0 {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut rpf_files: Vec<(usize, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.to_ascii_lowercase().ends_with(".rpf") {
+                return None;
+            }
+            let len = meta.len();
+            if len == 0 || len > max_file_bytes {
+                return None;
+            }
+            let priority = PAGE_CACHE_PRIORITY_ARCHIVES
+                .iter()
+                .position(|p| name.eq_ignore_ascii_case(p))
+                .unwrap_or(PAGE_CACHE_PRIORITY_ARCHIVES.len());
+            Some((priority, len, path))
+        })
+        .collect();
+    rpf_files.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+    let mut chosen = Vec::new();
+    let mut remaining = budget_bytes;
+    for (_, len, path) in rpf_files {
+        if len > remaining {
+            continue;
+        }
+        remaining -= len;
+        chosen.push(path);
+        if remaining == 0 {
+            break;
+        }
+    }
+    chosen
+}
+
+fn open_sequential_read(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
+fn lower_current_thread_priority() {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+        // SAFETY: pseudo-handle to the current thread and a documented Win32 priority constant.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
+}
+
+/// Asynchronous low-priority OS Page Cache warm-up over core/small `.rpf`
+/// archives (`RAFX_PAGE_CACHE_WARM=0` disables), keeping large streaming packs
+/// out so startup and 16 GB RAM PCs are never stalled.
+pub(crate) fn spawn_page_cache_warmup(exe: &Path) {
+    let constrained_ram = HardwareProfile { ram_gb: pc_ram_gb(), ..Default::default() }.is_constrained_ram();
+    let budget = page_cache_budget_bytes(
+        constrained_ram,
+        std::env::var("RAFX_PAGE_CACHE_WARM").ok().as_deref(),
+    );
+    if budget == 0 {
+        return;
+    }
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    const MAX_ARCHIVE_BYTES: u64 = 128 << 20;
+    let files = page_cache_candidates(dir, MAX_ARCHIVE_BYTES, budget);
+    if files.is_empty() {
+        return;
+    }
+    let count = files.len();
+    println!("Storage: warming OS page cache for {count} core archives (limit {} MB).", budget >> 20);
+    let _ = std::thread::Builder::new()
+        .name("page-cache-warm".into())
+        .spawn(move || {
+            use std::io::Read;
+            lower_current_thread_priority();
+            let mut buf = vec![0u8; 256 << 10];
+            for path in &files {
+                let Ok(mut f) = open_sequential_read(path) else {
+                    continue;
+                };
+                while let Ok(n) = f.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+        });
 }
 
 /// `RAFX_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -2662,7 +2955,7 @@ mod tests {
         let (new, gone) = migrated(old).unwrap();
         assert_eq!(
             new,
-            "# Saved\r\nRAFX_MENU_RES=1440\r\nRAFX_AMBIENT=0.8\r\nRAFX_TEXTURE_QUALITY=half\r\nRAFX_PANEL_SEE=25\r\nRAFX_MENU_SETTINGS_VERSION=2\r\n"
+            "# Saved\r\nRAFX_MENU_RES=1440\r\nRAFX_AMBIENT=0.8\r\nRAFX_TEXTURE_QUALITY=half\r\nRAFX_PANEL_SEE=25\r\nRAFX_MENU_SETTINGS_VERSION=3\r\n"
         );
         assert_eq!(gone, ["RAFX_ALIAS_TARGETS=0", "RAFX_TEX_PARK=", "RAFX_RELAY=2"]);
         assert!(migrated(&new).is_none());
@@ -2670,10 +2963,10 @@ mod tests {
         assert!(migrated(&format!("{new}RAFX_ALIAS_TARGETS=0\r\n")).is_none());
         // A file of version 1 (the test build's question) is asked once more: the rule is wider now.
         let (again, more) = migrated("RAFX_MENU_SETTINGS_VERSION=1\r\nRAFX_THIN=1\r\nRAFX_MENU_RT=off\r\n").unwrap();
-        assert_eq!((again.as_str(), more), ("RAFX_MENU_RT=off\r\nRAFX_MENU_SETTINGS_VERSION=2\r\n", vec!["RAFX_THIN=1".to_owned()]));
+        assert_eq!((again.as_str(), more), ("RAFX_MENU_RT=off\r\nRAFX_MENU_SETTINGS_VERSION=3\r\n", vec!["RAFX_THIN=1".to_owned()]));
         // Nothing to take out: only the version is added.
         let (plain, none) = migrated("RAFX_MENU_RES=1440\r\n").unwrap();
-        assert_eq!((plain.as_str(), none.len()), ("RAFX_MENU_RES=1440\r\nRAFX_MENU_SETTINGS_VERSION=2\r\n", 0));
+        assert_eq!((plain.as_str(), none.len()), ("RAFX_MENU_RES=1440\r\nRAFX_MENU_SETTINGS_VERSION=3\r\n", 0));
     }
 
     /// RAY TRACING goes to the card's ray tracing cores where it has them, unless the switch
@@ -3480,7 +3773,7 @@ RAFX_MENU_S_RES=360
     }
 
     #[test]
-    fn default_settings_target_30fps_faces_and_no_10s_prop_stalls() {
+    fn default_settings_target_30fps_faces_and_complete_draws() {
         use clap::Parser;
         #[derive(clap::Parser)]
         struct Plain {
@@ -3494,8 +3787,30 @@ RAFX_MENU_S_RES=360
         assert_eq!(s.get("RAFX_LEAVE_OUT").map(String::as_str), Some("731a39171b568298"));
         assert_eq!(s.get("RAFX_CHARACTER_WAIT").map(String::as_str), Some("1"));
         assert_eq!(s.get("RAFX_PIPELINE_WAIT_ALL").map(String::as_str), Some("0"));
-        assert_eq!(s.get("RAFX_PIPELINE_WAIT_MS").map(String::as_str), Some("24"));
-        assert_eq!(s.get("RAFX_EARLY_TEXTURES_MS").map(String::as_str), Some("24"));
+        assert_eq!(s.get("RAFX_PIPELINE_WAIT_MS").map(String::as_str), Some("60"));
+        assert_eq!(s.get("RAFX_PIPELINE_COMPUTE_WAIT_MS").map(String::as_str), Some("250"));
+        assert_eq!(s.get("RAFX_SCREEN_WAIT_MS").map(String::as_str), Some("600"));
+        assert_eq!(s.get("RAFX_SCREEN_WAIT_ONCE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_HELD_FRAME_MS").map(String::as_str), Some("2500"));
+        assert_eq!(s.get("RAFX_PIPELINE_ASKED_WORKERS").map(String::as_str), Some("2"));
+        assert_eq!(s.get("RAFX_PIPELINE_KEEP_FREE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_COMPUTE_KEEP").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_EARLY_TEXTURES_MS").map(String::as_str), Some("12"));
+        assert_eq!(s.get("RAFX_DUE_INDEX").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_SUBMIT_SPLIT").map(String::as_str), Some("2"));
+        assert_eq!(s.get("RAFX_PACK_SMALL").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_SPARE_SCALE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_TEX_PARK_LESS_SETTLE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_AMBIENT_ONCE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_AMBIENT_SPECULAR").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_AMBIENT_SPECULAR_BOUND").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_AMBIENT_CHROMA_SCRUB").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_DLSS_PLANES_ORDER").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_RT_SKIP_DEAD").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_RT_SKIP_GATHER_COPY").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_INDIRECT_MERGE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_GPU_DETILE").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_DSTORAGE_STAGING_NEXT").map(String::as_str), Some("1"));
     }
 
     #[test]
@@ -3507,11 +3822,16 @@ RAFX_MENU_S_RES=360
         };
         let (s, series_s) = settings_for_hw(&options(), &[], Some(Path::new(r"C:\nv")), &hw);
         assert!(series_s);
+        assert_eq!(s.get("RAFX_POOL_TRIM").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_POOL_TRIM_CARD_MB").map(String::as_str), Some("4800"));
         assert_eq!(s.get("RAFX_TEXTURE_BLOCK_MB").map(String::as_str), Some("16"));
         assert_eq!(s.get("RAFX_CARD_BUFFERS_MB").map(String::as_str), Some("512"));
         assert_eq!(s.get("RAFX_MEMORY_CARD_MB").map(String::as_str), Some("512"));
-        assert_eq!(s.get("RAFX_TEXTURE_KEEP_PERCENT").map(String::as_str), Some("74"));
-        assert_eq!(s.get("RAFX_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("84"));
+        assert_eq!(s.get("RAFX_TEXTURE_SOFT_MB").map(String::as_str), Some("1536"));
+        assert_eq!(s.get("RAFX_TEXTURE_QUALITY").map(String::as_str), Some("medium"));
+        assert_eq!(s.get("RAFX_TEXTURE_KEEP_PERCENT").map(String::as_str), Some("64"));
+        assert_eq!(s.get("RAFX_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("72"));
+        assert_eq!(s.get("RAFX_TEX_PARK_LESS_MB").map(String::as_str), Some("1536"));
         assert_eq!(s.get("RAFX_WAIT_RESIDENT").map(String::as_str), Some("textures"));
         assert_eq!(s.get("RAFX_STREAMLINE_PRESENT").map(String::as_str), Some("1"));
         assert_eq!(s.get("RAFX_PAGE_BUFFERS").map(String::as_str), Some("3"));
@@ -3519,12 +3839,51 @@ RAFX_MENU_S_RES=360
         let mut fg = options();
         fg.framegen = Some(2);
         let (s_fg, _) = settings_for_hw(&fg, &[], Some(Path::new(r"C:\nv")), &hw);
-        assert_eq!(s_fg.get("RAFX_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("76"));
+        assert_eq!(s_fg.get("RAFX_TEXTURE_SOFT_MB").map(String::as_str), Some("1280"));
+        assert_eq!(s_fg.get("RAFX_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("66"));
+        assert_eq!(s_fg.get("RAFX_TEX_PARK_LESS_MB").map(String::as_str), Some("2300"));
         assert!(!s_fg.contains_key("RAFX_STREAMLINE_PRESENT"));
+
+        let empty_thin = parse_menu("RAFX_THIN=\n");
+        let (s_empty_thin, _) = settings_for_hw(&fg, &empty_thin, Some(Path::new(r"C:\nv")), &hw);
+        assert_eq!(s_empty_thin.get("RAFX_THIN").map(String::as_str), Some("1"));
+
+        let no_thin = parse_menu("RAFX_THIN=0\n");
+        let (s_no_thin, _) = settings_for_hw(&fg, &no_thin, Some(Path::new(r"C:\nv")), &hw);
+        assert_eq!(s_no_thin.get("RAFX_THIN").map(String::as_str), Some("0"));
+        assert!(!s_no_thin.contains_key("RAFX_FRAMEGEN_ROOM_RESERVE"));
+        assert_eq!(s_no_thin.get("RAFX_TEX_PARK_LESS_MB").map(String::as_str), Some("1536"));
+        assert_eq!(s_no_thin.get("RAFX_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("72"));
+        assert_eq!(s_no_thin.get("RAFX_TEXTURE_SOFT_MB").map(String::as_str), Some("1536"));
+        assert_eq!(s_no_thin.get("RAFX_STREAMLINE_PRESENT").map(String::as_str), Some("1"));
 
         let mut force_x = options();
         force_x.series_x = true;
         assert!(!settings_for_hw(&force_x, &[], None, &hw).1);
+    }
+
+    #[test]
+    fn amd_rx_7600_8gb_gets_series_s_vram_room_and_cold_pipeline_caps_without_dlss() {
+        let hw = HardwareProfile {
+            vram_bytes: 8152 << 20,
+            ram_gb: Some(32),
+            adapter_name: "AMD Radeon RX 7600".to_owned(),
+        };
+        let (s, series_s) = settings_for_hw(&options(), &[], None, &hw);
+        assert!(series_s);
+        assert!(!s.contains_key("RAFX_DLSS"));
+        assert_eq!(s.get("RAFX_POOL_TRIM").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_POOL_TRIM_CARD_MB").map(String::as_str), Some("4800"));
+        assert_eq!(s.get("RAFX_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("72"));
+        assert_eq!(s.get("RAFX_TEXTURE_SOFT_MB").map(String::as_str), Some("1536"));
+        assert_eq!(s.get("RAFX_TEXTURE_KEEP_PERCENT").map(String::as_str), Some("64"));
+        assert_eq!(s.get("RAFX_TEX_PARK_LESS_MB").map(String::as_str), Some("1536"));
+        assert_eq!(s.get("RAFX_TEXTURE_QUALITY").map(String::as_str), Some("medium"));
+        assert_eq!(s.get("RAFX_TEXTURE_BLOCK_MB").map(String::as_str), Some("16"));
+        assert_eq!(s.get("RAFX_PAGE_BUFFERS").map(String::as_str), Some("3"));
+        assert_eq!(s.get("RAFX_PIPELINE_COMPUTE_WAIT_MS").map(String::as_str), Some("250"));
+        assert_eq!(s.get("RAFX_PIPELINE_ASKED_WORKERS").map(String::as_str), Some("2"));
+        assert_eq!(s.get("RAFX_SCREEN_WAIT_ONCE").map(String::as_str), Some("1"));
     }
 
     #[test]
@@ -3551,31 +3910,78 @@ RAFX_MENU_S_RES=360
         };
         let (s, _) = settings_for_hw(&options(), &[], None, &hw);
         assert!(!s.contains_key("RAFX_PAGE_BUFFERS"));
+        assert_eq!(s.get("RAFX_POOL_TRIM").map(String::as_str), Some("1"));
         assert_eq!(s.get("RAFX_LAZY_PHYSICAL").map(String::as_str), Some("1"));
+        assert_eq!(s.get("RAFX_RAM_TRIM").map(String::as_str), Some("soft"));
     }
 
     #[test]
-    fn lite_preset_caps_vram_disables_heavy_passes_and_keeps_faces() {
-        let menu = parse_menu("RAFX_MENU_PRESET=lite\nRAFX_MENU_DLSS=off\n");
+    fn lite_preset_and_gtx_1660s_adapt_cleanly_without_clobbering_user_choices() {
+        let menu = parse_menu("RAFX_MENU_PRESET=lite\nRAFX_VRAM_BUDGET_MB=5632\nRAFX_MENU_DLSS=performance\nRAFX_SHARPEN=0.5\nRAFX_HW_RT=1\n");
         let mut o = options();
         o.framegen = Some(4);
-        let hw = HardwareProfile {
-            vram_bytes: 6 << 30,
+        let gtx1660s = HardwareProfile {
+            vram_bytes: 5966 << 20,
             ram_gb: Some(16),
-            adapter_name: "GeForce RTX 2060".to_owned(),
+            adapter_name: "NVIDIA GeForce GTX 1660 SUPER".to_owned(),
         };
-        let (s, series_s) = settings_for_hw(&o, &menu, None, &hw);
+        let (s, series_s) = settings_for_hw(&o, &menu, Some(Path::new(r"C:\nv")), &gtx1660s);
         assert!(series_s);
         assert_eq!(s.get("RAFX_MENU_PRESET").map(String::as_str), Some("lite"));
-        assert_eq!(s.get("RAFX_MENU_ULTRA").map(String::as_str), Some("0"));
         assert_eq!(s.get("RAFX_CARD_ROOM_FOR_TARGETS_MB").map(String::as_str), Some("768"));
-        assert_eq!(s.get("RAFX_VRAM_BUDGET_MB").map(String::as_str), Some("5632"));
+        // Stale 5632 MB cap is cleared so small_card_headroom (-512 MB) protects 6 GB cards.
+        assert!(!s.contains_key("RAFX_VRAM_BUDGET_MB"));
         assert_eq!(s.get("RAFX_TEXTURE_SOFT_MB").map(String::as_str), Some("1536"));
         assert_eq!(s.get("RAFX_TEXTURE_QUALITY").map(String::as_str), Some("half"));
+        assert_eq!(s.get("RAFX_RAM_TRIM").map(String::as_str), Some("soft"));
         assert_eq!(s.get("RAFX_LEAVE_OUT").map(String::as_str), Some("731a39171b568298"));
+        // GTX 1660S has no DLSS/FG/HWRT.
+        assert!(!s.contains_key("RAFX_DLSS"));
+        assert!(!s.contains_key("RAFX_SHARPEN"));
         assert!(!s.contains_key("RAFX_FRAMEGEN"));
         assert!(!s.contains_key("RAFX_HW_RT"));
         assert_eq!(s.get("RAFX_AMBIENT").map(String::as_str), Some("0.8"));
         assert_eq!(s.get("RAFX_AMBIENT_AIR").map(String::as_str), Some("1"));
+
+        // Explicit user choices under Custom/Lite are never silently overwritten when supported by the GPU.
+        let custom_menu = parse_menu("RAFX_MENU_PRESET=custom\nRAFX_MENU_CONSOLE=series-x\nRAFX_MENU_RES=1440\nRAFX_MENU_DLSS=quality\nRAFX_TEXTURE_QUALITY=medium\nRAFX_MENU_RT=software\n");
+        let rtx3060 = HardwareProfile {
+            vram_bytes: 12288 << 20,
+            ram_gb: Some(16),
+            adapter_name: "NVIDIA GeForce RTX 3060".to_owned(),
+        };
+        let (sc, series_s_custom) = settings_for_hw(&options(), &custom_menu, Some(Path::new(r"C:\nv")), &rtx3060);
+        assert!(!series_s_custom);
+        assert_eq!(sc.get("RAFX_DLSS_MODE").map(String::as_str), Some("quality"));
+        assert_eq!(sc.get("RAFX_TEXTURE_QUALITY").map(String::as_str), Some("medium"));
+        assert_eq!(sc.get("RAFX_BVH_BUILDER").map(String::as_str), Some("1"));
+        assert_eq!(sc.get("RAFX_RAM_TRIM").map(String::as_str), Some("soft"));
+    }
+
+    #[test]
+    fn page_cache_warmup_prioritizes_small_core_archives_within_ram_budget() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::page_cache_budget_bytes(false, Some("0")), 0);
+        assert_eq!(super::page_cache_budget_bytes(true, None), 128 * MIB);
+        assert_eq!(super::page_cache_budget_bytes(false, None), 384 * MIB);
+
+        let dir = std::env::temp_dir().join(format!("rafx-page-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, bytes: usize| std::fs::write(dir.join(name), vec![0u8; bytes]).unwrap();
+        make("extra_small.rpf", 1024);
+        make("script.rpf", 4096);
+        make("shaders.rpf", 2048);
+        make("huge.rpf", 100_000);
+        make("ignored.txt", 512);
+
+        let chosen = super::page_cache_candidates(&dir, 10_000, 7000);
+        let names: Vec<String> = chosen
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(names, vec!["shaders.rpf", "script.rpf"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

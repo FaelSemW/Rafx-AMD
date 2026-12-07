@@ -459,13 +459,7 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
     let bad = bad_keys(&bad, &fingerprint().0);
     let early: HashSet<&str> = early.lines().collect();
     let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            !bad.contains(key) && (early.contains(key) || slow.contains(key))
-        })
-        .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    let all = library_candidates(&keys, &bad, &early, &slow);
     let threads = library_workers(jobs, all.len());
     println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
     let began = Instant::now();
@@ -495,6 +489,27 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         began.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// Most known pipelines packed into `host-pipelines.bin` when no run has recorded
+/// `early-pipelines.txt` yet (`translate::precompile` leaves only ~2,762 compute pipelines).
+const COLD_LIBRARY_MAX: usize = 6000;
+
+fn library_candidates(
+    keys: &[String],
+    bad: &HashSet<&str>,
+    early: &HashSet<&str>,
+    slow: &HashSet<&str>,
+) -> Vec<usize> {
+    let cold_fallback = early.is_empty() && keys.len() <= COLD_LIBRARY_MAX;
+    let mut all: Vec<usize> = (0..keys.len())
+        .filter(|&n| {
+            let key = keys[n].as_str();
+            !bad.contains(key) && (cold_fallback || early.contains(key) || slow.contains(key))
+        })
+        .collect();
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), !slow.contains(keys[n].as_str()), &keys[n]));
+    all
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -728,6 +743,20 @@ mod tests {
     /// driver and the samplers' order only, and the mark adds the program and
     /// the card. Two settings of the translator give one fingerprint, so their
     /// pipelines with the same contents share their marks.
+    #[test]
+    fn cold_precompile_populates_library_when_early_list_is_empty() {
+        let keys = vec!["aaa".to_owned(), "bbb".to_owned(), "ccc".to_owned()];
+        let bad = HashSet::from(["bbb"]);
+        let early = HashSet::new();
+        let slow = HashSet::from(["ccc"]);
+        // Without an early list (first precompile before gameplay), pack non-bad known
+        // compute pipelines (slow first) instead of leaving host-pipelines.bin empty.
+        assert_eq!(super::library_candidates(&keys, &bad, &early, &slow), vec![2, 0]);
+
+        let early_recorded = HashSet::from(["aaa"]);
+        assert_eq!(super::library_candidates(&keys, &bad, &early_recorded, &slow), vec![0, 2]);
+    }
+
     #[test]
     fn marks_by_name_follow_program_card_and_driver_only() {
         let a = mark_fingerprint("driver+samplers", "p", "card", false);

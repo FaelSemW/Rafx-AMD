@@ -559,8 +559,19 @@ fn is_neutral(raw: usize) -> bool {
         .any(|n| n.get().and_then(Option::as_ref).is_some_and(|t| windows::core::Interface::as_raw(t) as usize == raw))
 }
 
+/// Neutral fallback texel (`[0x30, 0x30, 0x30, 0x80]`): ~18% linear mid-gray
+/// RGB so unuploaded textures do not blow out to chalk-white under PBR lighting
+/// or turn half-metallic in packed material maps, while preserving 0.5 alpha.
+const NEUTRAL_TEXEL: [u8; 4] = [0x30, 0x30, 0x30, 0x80];
+
+fn fill_neutral_texels(dst: &mut [u8]) {
+    for texel in dst.chunks_exact_mut(4) {
+        texel.copy_from_slice(&NEUTRAL_TEXEL);
+    }
+}
+
 /// Makes the gray stand-in of `kind` ([`neutral_of`]): one level of
-/// R8G8B8A8 0x80, every face of a cube filled.
+/// R8G8B8A8 filled with [`NEUTRAL_TEXEL`], every face of a cube filled.
 fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     let (dimension, depth_or_array) = match kind {
         Neutral::Flat => (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1u16),
@@ -574,7 +585,7 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     // SAFETY: the buffer's mapping; plain creation and recording,
     // waited for before what it names goes.
     unsafe {
-        std::ptr::write_bytes(data, 0x80, 256);
+        fill_neutral_texels(std::slice::from_raw_parts_mut(data, 256));
         let mut made: Option<ID3D12Resource> = None;
         device
             .CreateCommittedResource(
@@ -13827,6 +13838,13 @@ mod view_limit_tests {
             }
             assert!(bad.is_empty(), "unexpected D3D12 heap validation errors: {bad:?}");
         }
+    }
+
+    #[test]
+    fn neutral_fallback_texels_use_linear_mid_gray_rgb_and_midpoint_alpha() {
+        let mut buf = [0u8; 256];
+        super::fill_neutral_texels(&mut buf);
+        assert!(buf.chunks_exact(4).all(|px| px == [0x30, 0x30, 0x30, 0x80]));
     }
 }
 

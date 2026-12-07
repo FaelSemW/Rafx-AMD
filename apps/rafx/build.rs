@@ -21,6 +21,7 @@
 //! resource file written here, so no resource compiler is needed. It is the icon of the file
 //! in Explorer and on the taskbar; a launcher that starts rafx.exe shows its own.
 fn main() {
+    embed_beta_bundle();
     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("msvc") => {
             icon();
@@ -85,4 +86,126 @@ fn icon() {
     let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR")).join("rafx-icon.res");
     std::fs::write(&out, res).expect("the .res is written into OUT_DIR");
     println!("cargo:rustc-link-arg-bins={}", out.display());
+}
+
+fn collect_files(root: &std::path::Path, rel_prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let rel = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if path.is_dir() {
+            collect_files(&path, &rel, out);
+        } else if path.is_file()
+            && let Ok(bytes) = std::fs::read(&path)
+        {
+            out.push((rel, bytes));
+        }
+    }
+}
+
+/// Packs `rafxbeta.exe` and `shader-replace/` (when built under `beta/target/`)
+/// into a single zlib-compressed bundle inside `OUT_DIR` so `rafx.exe` works standalone
+/// on any PC without shipping a second `.exe`.
+fn embed_beta_bundle() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = manifest_dir.join("..").join("..");
+    let candidates = [
+        (
+            repo.join("beta").join("target").join("release").join("rafxbeta.exe"),
+            repo.join("beta").join("target").join("shader-replace"),
+        ),
+        (
+            repo.join("target").join("release").join("beta").join("rafxbeta.exe"),
+            repo.join("target").join("release").join("beta").join("shader-replace"),
+        ),
+    ];
+    let found = candidates.iter().find(|(exe, shaders)| exe.is_file() && shaders.is_dir());
+    let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let out_file = out_dir.join("rafxbeta-bundle.bin");
+    let stamp_file = out_dir.join("rafxbeta-bundle.stamp");
+
+    let Some((exe_path, shaders_dir)) = found else {
+        println!("cargo:rerun-if-changed={}", candidates[0].0.display());
+        println!("cargo:rerun-if-changed={}", candidates[1].0.display());
+        let _ = std::fs::write(&out_file, []);
+        return;
+    };
+
+    println!("cargo:rerun-if-changed={}", exe_path.display());
+    println!("cargo:rerun-if-changed={}", shaders_dir.display());
+
+    let meta_stamp = |p: &std::path::Path| -> (u64, u128) {
+        std::fs::metadata(p).map_or((0, 0), |m| {
+            let t = m
+                .modified()
+                .ok()
+                .and_then(|ts| ts.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (m.len(), t)
+        })
+    };
+    let exe_dir = exe_path.parent().unwrap_or(repo.as_path());
+    let pb_bin = repo.join("Projeto Burro").join("bin");
+    let (exe_len, exe_mod) = meta_stamp(exe_path);
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let exe_bytes = std::fs::read(exe_path).expect("read rafxbeta.exe for embedding");
+    entries.push(("rafxbeta.exe".to_owned(), exe_bytes));
+
+    for rel in [
+        "msvcp140.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll",
+        "D3D12/D3D12Core.dll",
+    ] {
+        let cand = [exe_dir.join(rel), pb_bin.join(rel)]
+            .into_iter()
+            .find(|p| p.is_file());
+        if let Some(p) = cand
+            && let Ok(bytes) = std::fs::read(&p)
+        {
+            println!("cargo:rerun-if-changed={}", p.display());
+            entries.push((rel.to_owned(), bytes));
+        }
+    }
+
+    collect_files(shaders_dir, "shader-replace", &mut entries);
+    let total_raw: usize = entries.iter().map(|(_, b)| b.len()).sum();
+    let stamp = format!("{exe_len}:{exe_mod}:{}:{total_raw}", entries.len());
+
+    if out_file.is_file() && std::fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str()) {
+        return;
+    }
+
+    let mut raw = Vec::with_capacity(total_raw + entries.len() * 64 + 8);
+    raw.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (rel, data) in &entries {
+        let rel_b = rel.as_bytes();
+        raw.extend_from_slice(&(rel_b.len() as u16).to_le_bytes());
+        raw.extend_from_slice(rel_b);
+        raw.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        raw.extend_from_slice(data);
+    }
+
+    let mut comp_buf = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let config = zlib_rs::DeflateConfig::new(6);
+    let (packed, rc) = zlib_rs::compress_slice(&mut comp_buf, &raw, config);
+    assert_eq!(rc, zlib_rs::ReturnCode::Ok, "failed to compress RafxBeta bundle");
+
+    let mut bundle = Vec::with_capacity(12 + packed.len());
+    bundle.extend_from_slice(b"RFXB");
+    bundle.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    bundle.extend_from_slice(packed);
+
+    std::fs::write(&out_file, &bundle).expect("write rafxbeta-bundle.bin");
+    let _ = std::fs::write(&stamp_file, stamp);
 }

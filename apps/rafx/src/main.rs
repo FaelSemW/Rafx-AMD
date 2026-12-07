@@ -528,6 +528,10 @@ enum Command {
     #[cfg(windows)]
     #[command(hide = true)]
     HardwareRt,
+    /// Install or sync a RafxBeta SDK/runtime inside `%LOCALAPPDATA%\RafxBeta`.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    BetaSdk { kind: String },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -755,6 +759,7 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe, mark.as_deref());
             }
             rafx_core::logging::init("info");
+            play::spawn_page_cache_warmup(&ready.exe);
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             // Other mods, each in its own place: after MFG's slot, before the title runs.
@@ -877,6 +882,14 @@ fn main() -> Result<()> {
         Command::GetD3d12 => play::get_d3d12(),
         #[cfg(windows)]
         Command::GetMfg => play::get_mfg(),
+        #[cfg(windows)]
+        Command::BetaSdk { kind } => {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."));
+            launcher::beta::install_beta_sdk(&kind, &exe_dir)
+        }
         #[cfg(windows)]
         Command::Pads { seconds } => {
             play::pad_settings();

@@ -3422,6 +3422,41 @@ fn keep_free_bytes() -> u64 {
 /// the card's budget less \`RAFX_TEXTURE_KEEP_FREE_MB\` and the bytes the
 /// title holds on the card that are not host copies (render targets,
 /// buffers, scratch). \`None\` with the reserve off or no card query.
+fn local_texture_bytes(total_or_filled: u64, parked_bytes: u64) -> u64 {
+    total_or_filled.saturating_sub(parked_bytes)
+}
+
+fn local_host_textures_now() -> u64 {
+    local_texture_bytes(
+        HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed),
+        crate::pool::parked_now()[1],
+    )
+}
+
+fn local_filled_textures_now() -> u64 {
+    local_texture_bytes(
+        KINDS[1]
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(crate::tiles::given_total()),
+        crate::pool::parked_now()[1],
+    )
+}
+
+fn dynamic_texture_cap_with(budget: u64, used: u64, keep: u64, local_host_textures: u64) -> u64 {
+    let others = used.saturating_sub(local_host_textures);
+    budget.saturating_sub(keep).saturating_sub(others)
+}
+
+fn soft_target_and_filled(
+    soft: Option<u64>,
+    dynamic_cap: Option<u64>,
+    local_filled: u64,
+    local_host_textures: u64,
+) -> Option<(u64, u64)> {
+    soft.map(|limit| (limit, local_filled))
+        .or_else(|| dynamic_cap.map(|cap| (cap, local_host_textures)))
+}
+
 #[cfg(windows)]
 fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
     let keep = keep_free_bytes();
@@ -3429,9 +3464,7 @@ fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
         return None;
     }
     let [budget, used, ..] = memory?;
-    let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-    let others = used.saturating_sub(total);
-    Some(budget.saturating_sub(keep).saturating_sub(others))
+    Some(dynamic_texture_cap_with(budget, used, keep, local_host_textures_now()))
 }
 
 fn first_upload_allowance_mb() -> u64 {
@@ -3480,7 +3513,7 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     // (render targets, buffers, scratch) and that reserve, so it moves with
     // the scene instead of a fixed byte count.
     if let Some(cap) = dynamic_texture_cap(memory) {
-        let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+        let total = local_host_textures_now();
         if total.saturating_add(reserve) > cap {
             FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4528,9 +4561,13 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most, unmapped_only) = idle_sweep_policy(host_idle, card_rule);
     // Past the soft budget the copies idle for a while go down to it, as on
     // a full card; nothing is refused for it ([`room`] stands).
-    let (idle_ms, most) = match soft_budget().or_else(|| dynamic_texture_cap(memory)) {
-        Some(soft) => {
-            let filled = HOST_TEXTURES[1].load(Relaxed);
+    let (idle_ms, most) = match soft_target_and_filled(
+        soft_budget(),
+        dynamic_texture_cap(memory),
+        local_filled_textures_now(),
+        local_host_textures_now(),
+    ) {
+        Some((soft, filled)) => {
             let kept = soft_keep(filled, soft, (idle_ms, most));
             if kept != (idle_ms, most) {
                 SOFT_SWEEPS.fetch_add(1, Relaxed);
@@ -11582,5 +11619,32 @@ mod alias_share_tests {
         // At >=85% DXGI usage or with explicit tight cap, pool holes never hide DXGI pressure.
         assert_eq!(super::effective_vram_used(budget, 5500 * MIB, 1200 * MIB, 100 * MIB, true, false), 5500 * MIB);
         assert_eq!(super::effective_vram_used(budget, 5100 * MIB, 1200 * MIB, 100 * MIB, true, true), 5100 * MIB);
+    }
+
+    #[test]
+    fn parked_ram_is_excluded_from_local_vram_texture_budget_math() {
+        const MIB: u64 = 1 << 20;
+        let host_textures_total = 5_500 * MIB; // 2,500 MB local textures + 1,000 MB RTs + 2,000 MB parked in RAM
+        let filled_total = 4_500 * MIB; // 2,500 MB local filled + 2,000 MB parked in RAM
+        let parked = 2_000 * MIB;
+        let local_host = super::local_texture_bytes(host_textures_total, parked);
+        let local_filled = super::local_texture_bytes(filled_total, parked);
+        assert_eq!(local_host, 3_500 * MIB);
+        assert_eq!(local_filled, 2_500 * MIB);
+
+        // DXGI local used = 5,300 MB => other card allocations (AMD unaccounted / buffers) = 1,800 MB.
+        let cap = super::dynamic_texture_cap_with(6_376 * MIB, 5_300 * MIB, 1_024 * MIB, local_host);
+        assert_eq!(cap, 3_552 * MIB);
+        assert!(local_host <= cap, "3,500 MB local host textures still fit 3,552 MB cap once parked RAM is excluded");
+
+        // Explicit RAFX_TEXTURE_SOFT_MB weighs only local filled textures (excluding RTs and parked RAM).
+        assert_eq!(
+            super::soft_target_and_filled(Some(1_536 * MIB), Some(cap), local_filled, local_host),
+            Some((1_536 * MIB, 2_500 * MIB))
+        );
+        assert_eq!(
+            super::soft_target_and_filled(None, Some(cap), local_filled, local_host),
+            Some((cap, 3_500 * MIB))
+        );
     }
 }

@@ -378,6 +378,7 @@ dependencies = [
  "walkdir",
  "windows",
  "windows-sys",
+ "zlib-rs",
 ]
 
 [[package]]

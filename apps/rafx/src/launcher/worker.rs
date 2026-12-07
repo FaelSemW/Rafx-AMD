@@ -1,9 +1,10 @@
 //! Background hardware probing, native Windows file picking, and `rafx.exe` child runners.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use super::model::{GAME_EXE, HardwareInfo, LauncherConfig};
 
@@ -280,8 +281,7 @@ pub fn open_folder(path: &Path) {
     let _ = path;
 }
 
-pub fn notify(hwnd_raw: usize, tx: &mpsc::Sender<WorkerEvent>, ev: WorkerEvent) {
-    let _ = tx.send(ev);
+fn post_wake(hwnd_raw: usize) {
     #[cfg(windows)]
     if hwnd_raw != 0 {
         use windows_sys::Win32::Foundation::HWND;
@@ -293,6 +293,11 @@ pub fn notify(hwnd_raw: usize, tx: &mpsc::Sender<WorkerEvent>, ev: WorkerEvent) 
     }
     #[cfg(not(windows))]
     let _ = hwnd_raw;
+}
+
+pub fn notify(hwnd_raw: usize, tx: &mpsc::Sender<WorkerEvent>, ev: WorkerEvent) {
+    let _ = tx.send(ev);
+    post_wake(hwnd_raw);
 }
 
 /// Strips ANSI escape sequences (`ESC [ ...`, `ESC ] ...`) and carriage returns from child logs
@@ -354,31 +359,88 @@ fn spawn_piped(exe: &Path, args: &[String], extra_env: &[(&str, &str)]) -> std::
     cmd.spawn()
 }
 
+fn open_session_log_writer(log_path: Option<&Path>, header: &[String]) -> Arc<Mutex<Option<BufWriter<std::fs::File>>>> {
+    let writer = log_path.and_then(|path| {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::File::create(path).ok().map(|f| {
+            let mut w = BufWriter::new(f);
+            for line in header {
+                let _ = writeln!(w, "{line}");
+            }
+            let _ = writeln!(w, "=== LIVE OUTPUT START ===");
+            let _ = w.flush();
+            w
+        })
+    });
+    Arc::new(Mutex::new(writer))
+}
+
+fn pump_child_stream<R: std::io::Read>(
+    reader: R,
+    hwnd: usize,
+    tx: mpsc::Sender<WorkerEvent>,
+    log_writer: Arc<Mutex<Option<BufWriter<std::fs::File>>>>,
+    last_wake: Arc<Mutex<Instant>>,
+) {
+    for line in BufReader::new(reader).lines().map_while(Result::ok) {
+        let clean = strip_ansi(&line);
+        if let Some(w) = log_writer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            let _ = writeln!(w, "{clean}");
+            let _ = w.flush();
+        }
+        let _ = tx.send(WorkerEvent::OutputLine(clean));
+        let should_wake = {
+            let mut last = last_wake.lock().unwrap_or_else(|e| e.into_inner());
+            if last.elapsed() >= Duration::from_millis(50) {
+                *last = Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if should_wake {
+            post_wake(hwnd);
+        }
+    }
+}
+
 fn stream_child(
-    mut child: Child,
+    child: Child,
     hwnd: usize,
     tx: &mpsc::Sender<WorkerEvent>,
     on_pid: impl Fn(Option<u32>),
 ) -> std::io::Result<bool> {
+    stream_child_logged(child, hwnd, tx, on_pid, None, &[])
+}
+
+fn stream_child_logged(
+    mut child: Child,
+    hwnd: usize,
+    tx: &mpsc::Sender<WorkerEvent>,
+    on_pid: impl Fn(Option<u32>),
+    log_path: Option<&Path>,
+    header: &[String],
+) -> std::io::Result<bool> {
+    let started = Instant::now();
     on_pid(Some(child.id()));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let log_writer = open_session_log_writer(log_path, header);
+    let last_wake = Arc::new(Mutex::new(Instant::now()));
 
     let h_out = stdout.map(|out| {
         let tx = tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                notify(hwnd, &tx, WorkerEvent::OutputLine(strip_ansi(&line)));
-            }
-        })
+        let lw = Arc::clone(&log_writer);
+        let wake = Arc::clone(&last_wake);
+        std::thread::spawn(move || pump_child_stream(out, hwnd, tx, lw, wake))
     });
     let h_err = stderr.map(|err| {
         let tx = tx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                notify(hwnd, &tx, WorkerEvent::OutputLine(strip_ansi(&line)));
-            }
-        })
+        let lw = Arc::clone(&log_writer);
+        let wake = Arc::clone(&last_wake);
+        std::thread::spawn(move || pump_child_stream(err, hwnd, tx, lw, wake))
     });
 
     let status = child.wait();
@@ -389,6 +451,15 @@ fn stream_child(
     if let Some(h) = h_err {
         let _ = h.join();
     }
+    if let Some(w) = log_writer.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let desc = match &status {
+            Ok(s) => format!("{s}"),
+            Err(e) => format!("wait_err={e}"),
+        };
+        let _ = writeln!(w, "=== LIVE OUTPUT END status={desc} elapsed={:.1}s ===", started.elapsed().as_secs_f32());
+        let _ = w.flush();
+    }
+    post_wake(hwnd);
     status.map(|s| s.success())
 }
 
@@ -542,6 +613,343 @@ pub fn spawn_rafx_command(
                 } else {
                     notify(hwnd, &tx, WorkerEvent::DownloadFinished { label, error: msg });
                 }
+            }
+        }
+    });
+}
+
+fn spawn_piped_in(
+    exe: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    extra_env: &[(String, String)],
+) -> std::io::Result<Child> {
+    let mut cmd = Command::new(exe);
+    for (k, _) in std::env::vars_os() {
+        let s = k.to_string_lossy();
+        if s.starts_with("RAFXBETA_") || s.starts_with("LARP_") {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.args(args)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.spawn()
+}
+
+fn finish_beta_session(
+    hwnd: usize,
+    tx: &mpsc::Sender<WorkerEvent>,
+    preload_label: Option<String>,
+    error: Option<String>,
+) {
+    match preload_label {
+        Some(label) => notify(hwnd, tx, WorkerEvent::DownloadFinished { label, error }),
+        None => notify(hwnd, tx, WorkerEvent::GameFinished(error)),
+    }
+}
+
+/// Runs `rafxbeta.exe` (`play` or `preload_label` with `RAFXBETA_PRELOAD=1`) inside
+/// `%LOCALAPPDATA%\RafxBeta`, persisting full session logs in `%LOCALAPPDATA%\RafxBeta\logs\`.
+pub fn spawn_beta_launch(
+    args: Vec<String>,
+    mut extra_env: Vec<(String, String)>,
+    auto_nv_heap_mb: Option<u32>,
+    is_nvidia: bool,
+    preload_label: Option<String>,
+    hwnd: usize,
+    tx: mpsc::Sender<WorkerEvent>,
+) {
+    std::thread::spawn(move || {
+        let finish_err = |msg: String| {
+            super::beta::append_beta_launcher_log(&[format!("ERROR: {msg}")]);
+            finish_beta_session(hwnd, &tx, preload_label.clone(), Some(msg));
+        };
+
+        let beta_exe = match super::beta::sync_beta_runtime(&launcher_dir()) {
+            Ok(p) => p,
+            Err(why) => {
+                finish_err(why);
+                return;
+            }
+        };
+
+        let prefix = if preload_label.is_some() { "preload" } else { "play" };
+        let log_path = super::beta::create_beta_session_log_path(prefix);
+        let cache_before = super::beta::beta_cache_file_count();
+        let nv_before = super::beta::query_beta_nv_profile_report(&beta_exe);
+
+        let mut header = vec![
+            format!("=== RafxBeta ({prefix}) session log ==="),
+            format!("exe: {}", beta_exe.display()),
+            format!("args: {}", args.join(" ")),
+            format!("cache_files_before: {cache_before}"),
+            format!("nv_profile_before: {nv_before}"),
+        ];
+        super::beta::append_beta_launcher_log(&[
+            format!("START {prefix}: log={} cache_files={cache_before}", log_path.display()),
+            format!("NV_BEFORE {nv_before}"),
+        ]);
+
+        #[cfg(windows)]
+        if let Some(mb) = auto_nv_heap_mb {
+            let msg = format!(
+                "=== GPU NVIDIA detectada com Shader Heap padrão (512 MiB) — aplicando `rafxbeta.exe nv-profile --mb {mb}` (confirme o UAC se solicitado)... ==="
+            );
+            notify(hwnd, &tx, WorkerEvent::OutputLine(msg.clone()));
+            match super::beta::run_elevated_nv_profile(&beta_exe, mb) {
+                Ok((Some(applied), report)) => {
+                    let ok_line = format!(
+                        "NVIDIA Shader Heap configurado para {applied} MiB (RafxBeta (shader heap)) ✓ [{report}]"
+                    );
+                    header.push(ok_line.clone());
+                    super::beta::append_beta_launcher_log(&[ok_line.clone()]);
+                    notify(hwnd, &tx, WorkerEvent::OutputLine(ok_line));
+                }
+                Ok((None, report)) => {
+                    let line = format!("nv-profile --mb {mb} sem valor retornado: {report}");
+                    header.push(line.clone());
+                    super::beta::append_beta_launcher_log(&[line]);
+                }
+                Err(why) => {
+                    let warn = format!(
+                        "Aviso: nv-profile --mb {mb} não foi aplicado ({why}); iniciando mesmo assim com Series S + Stream Budget 2500."
+                    );
+                    header.push(warn.clone());
+                    super::beta::append_beta_launcher_log(&[warn.clone()]);
+                    notify(hwnd, &tx, WorkerEvent::OutputLine(warn));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = auto_nv_heap_mb;
+
+        let d3d12_core = super::beta::beta_bin_dir().join("D3D12").join("D3D12Core.dll");
+        if !d3d12_core.is_file() {
+            notify(
+                hwnd,
+                &tx,
+                WorkerEvent::OutputLine(
+                    "=== Agility SDK 1.620.2 ausente em %LOCALAPPDATA%\\RafxBeta\\bin\\D3D12 — baixando da Microsoft (~22 MB)... ==="
+                        .to_owned(),
+                ),
+            );
+            let Some(runner) = rafx_exe() else {
+                finish_err("Não foi possível localizar rafx.exe para baixar o Agility SDK 1.620.2.".to_owned());
+                return;
+            };
+            match spawn_piped(&runner, &["beta-sdk".to_owned(), "d3d12".to_owned()], &[]) {
+                Ok(child) => match stream_child(child, hwnd, &tx, |_| {}) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        finish_err("Falha ao baixar Agility SDK 1.620.2 para RafxBeta (ver log).".to_owned());
+                        return;
+                    }
+                    Err(e) => {
+                        finish_err(format!("Erro ao aguardar download do Agility SDK 1.620.2: {e}"));
+                        return;
+                    }
+                },
+                Err(e) => {
+                    finish_err(format!("Erro ao iniciar download do Agility SDK 1.620.2: {e}"));
+                    return;
+                }
+            }
+        }
+
+        let beta_home = super::beta::beta_home_dir();
+        if is_nvidia
+            && super::beta::find_beta_dlss_dir(&beta_home).is_none()
+            && !beta_home.join(".dlss-auto-done").is_file()
+            && let Some(runner) = rafx_exe()
+        {
+            notify(
+                hwnd,
+                &tx,
+                WorkerEvent::OutputLine(
+                    "=== GPU NVIDIA detectada e DLSS ainda ausente em RafxBeta — tentando baixar NVIDIA DLSS (~70 MB, uma vez)... ==="
+                        .to_owned(),
+                ),
+            );
+            let _ = std::fs::write(beta_home.join(".dlss-auto-done"), b"1");
+            if let Ok(child) = spawn_piped(&runner, &["beta-sdk".to_owned(), "dlss".to_owned()], &[]) {
+                let _ = stream_child(child, hwnd, &tx, |_| {});
+            }
+            if let Some(dlss_dir) = super::beta::find_beta_dlss_dir(&beta_home) {
+                extra_env.retain(|(k, _)| k != "RAFXBETA_DLSS_PATH");
+                extra_env.push(("RAFXBETA_DLSS_PATH".to_owned(), dlss_dir.to_string_lossy().into_owned()));
+            }
+        }
+
+        let d3d12_bytes = std::fs::metadata(&d3d12_core).map_or(0, |m| m.len());
+        header.push(format!("d3d12core: {} ({d3d12_bytes} bytes)", d3d12_core.display()));
+        for (k, v) in &extra_env {
+            if k.starts_with("RAFXBETA_") {
+                header.push(format!("env {k}={v}"));
+            }
+        }
+
+        let log_banner = format!("Log completo em disco: {}", log_path.display());
+        notify(hwnd, &tx, WorkerEvent::OutputLine(log_banner.clone()));
+        super::beta::append_beta_launcher_log(&[log_banner]);
+
+        match spawn_piped_in(&beta_exe, &args, Some(&beta_home), &extra_env) {
+            Ok(child) => {
+                let ok = stream_child_logged(child, hwnd, &tx, |_| {}, Some(&log_path), &header);
+                let cache_after = super::beta::beta_cache_file_count();
+                let error = match ok {
+                    Ok(true) => None,
+                    Ok(false) => Some(format!(
+                        "RafxBeta ({prefix}) finalizou com erro (log salvo em {}).",
+                        log_path.display()
+                    )),
+                    Err(e) => Some(format!("Falha ao aguardar RafxBeta: {e}")),
+                };
+                super::beta::append_beta_launcher_log(&[format!(
+                    "END {prefix}: ok={} cache_before={cache_before} cache_after={cache_after} log={}",
+                    error.is_none(),
+                    log_path.display()
+                )]);
+                notify(
+                    hwnd,
+                    &tx,
+                    WorkerEvent::OutputLine(format!(
+                        "Cache RafxBeta: {cache_before} -> {cache_after} arquivos | Log: {}",
+                        log_path.display()
+                    )),
+                );
+                finish_beta_session(hwnd, &tx, preload_label, error);
+            }
+            Err(e) => finish_err(format!("Erro ao iniciar RafxBeta: {e}")),
+        }
+    });
+}
+
+/// Applies `rafxbeta.exe nv-profile --mb <mb>` with UAC Administrator elevation and records full output in logs.
+pub fn spawn_beta_nv_profile(mb: u32, hwnd: usize, tx: mpsc::Sender<WorkerEvent>) {
+    let label = format!("Beta NVIDIA Shader Heap ({mb} MB)");
+    std::thread::spawn(move || {
+        let beta_exe = match super::beta::sync_beta_runtime(&launcher_dir()) {
+            Ok(p) => p,
+            Err(why) => {
+                super::beta::append_beta_launcher_log(&[format!("nv-profile sync err: {why}")]);
+                notify(
+                    hwnd,
+                    &tx,
+                    WorkerEvent::DownloadFinished { label, error: Some(why) },
+                );
+                return;
+            }
+        };
+        #[cfg(windows)]
+        {
+            match super::beta::run_elevated_nv_profile(&beta_exe, mb) {
+                Ok((Some(applied), report)) => {
+                    let msg = format!(
+                        "NVIDIA Profile 'RafxBeta (shader heap)' aplicado: {applied} MiB (0x001ABC0F) ✓"
+                    );
+                    super::beta::append_beta_launcher_log(&[
+                        format!("nv-profile --mb {mb} OK: {applied} MiB"),
+                        format!("nv-profile report: {report}"),
+                    ]);
+                    notify(hwnd, &tx, WorkerEvent::OutputLine(msg));
+                    notify(hwnd, &tx, WorkerEvent::OutputLine(format!("Detalhes NVAPI: {report}")));
+                    notify(hwnd, &tx, WorkerEvent::DownloadFinished { label, error: None });
+                }
+                Ok((None, report)) => {
+                    super::beta::append_beta_launcher_log(&[format!("nv-profile --mb {mb} empty: {report}")]);
+                    notify(hwnd, &tx, WorkerEvent::OutputLine(report));
+                    notify(
+                        hwnd,
+                        &tx,
+                        WorkerEvent::DownloadFinished {
+                            label,
+                            error: Some("Driver NVIDIA não retornou o novo valor de shader heap.".to_owned()),
+                        },
+                    );
+                }
+                Err(why) => {
+                    super::beta::append_beta_launcher_log(&[format!("nv-profile --mb {mb} FAIL: {why}")]);
+                    notify(hwnd, &tx, WorkerEvent::OutputLine(why.clone()));
+                    notify(
+                        hwnd,
+                        &tx,
+                        WorkerEvent::DownloadFinished { label, error: Some(why) },
+                    );
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        notify(
+            hwnd,
+            &tx,
+            WorkerEvent::DownloadFinished {
+                label,
+                error: Some("nv-profile só está disponível no Windows.".to_owned()),
+            },
+        );
+    });
+}
+
+/// Runs a `rafxbeta.exe` utility command (e.g., `zip-logs`) inside `%LOCALAPPDATA%\RafxBeta`.
+pub fn spawn_beta_tool(
+    label: String,
+    args: Vec<String>,
+    extra_env: Vec<(String, String)>,
+    hwnd: usize,
+    tx: mpsc::Sender<WorkerEvent>,
+) {
+    std::thread::spawn(move || {
+        let beta_exe = match super::beta::sync_beta_runtime(&launcher_dir()) {
+            Ok(p) => p,
+            Err(why) => {
+                notify(
+                    hwnd,
+                    &tx,
+                    WorkerEvent::DownloadFinished { label, error: Some(why) },
+                );
+                return;
+            }
+        };
+        let beta_home = super::beta::beta_home_dir();
+        match spawn_piped_in(&beta_exe, &args, Some(&beta_home), &extra_env) {
+            Ok(child) => {
+                let error = match stream_child(child, hwnd, &tx, |_| {}) {
+                    Ok(true) => None,
+                    Ok(false) => Some(format!("{label} finalizou com erro (ver log abaixo).")),
+                    Err(e) => Some(format!("Falha ao aguardar {label}: {e}")),
+                };
+                super::beta::append_beta_launcher_log(&[format!(
+                    "TOOL {} ok={}",
+                    args.join(" "),
+                    error.is_none()
+                )]);
+                notify(hwnd, &tx, WorkerEvent::DownloadFinished { label, error });
+            }
+            Err(e) => {
+                let msg = format!("Erro ao iniciar {label}: {e}");
+                notify(
+                    hwnd,
+                    &tx,
+                    WorkerEvent::DownloadFinished {
+                        label,
+                        error: Some(msg),
+                    },
+                );
             }
         }
     });

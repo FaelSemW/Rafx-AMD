@@ -9,6 +9,9 @@
 
 # Build output
 /target/
+/beta/target/
+/beta/nvidia-sdk/
+/beta/amd-sdk/
 /tests/fixtures/*/target/
 
 # Local configuration (contains paths to YOUR files)
@@ -90,3 +93,6 @@ Thumbs.db
 /darner-settings.*.txt
 # A mod's overlay settings (DLSS Enabler writes it into the folder the launcher runs from)
 /imgui.ini
+
+# Local reference folder containing third-party binaries/DLLs (larp, DLSS, FSR, D3D12)
+/Projeto Burro/

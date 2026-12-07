@@ -1,8 +1,8 @@
-# Fetches the AMD files FSR 3 frame generation needs (about 30 MB) from AMD's own GitHub (the FidelityFX SDK,
-# GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) into a fidelityfx folder: by default amd-sdk\FidelityFX\bin here
-# (git-ignored), where scripts\play-nvidia.ps1 looks for them; `rafx get-fsr` names one under
-# %LOCALAPPDATA%\rafx. They are AMD's, under AMD's licence (saved beside them: read it); this repository does
-# not carry them, so each person gets them from AMD directly. Each file is checked against the SHA-256 of the
+# Fetches the AMD files FSR 3/4 upscaling and frame generation need (about 87 MB) from AMD's own GitHub (the
+# FidelityFX SDK, GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) into a fidelityfx folder: by default
+# amd-sdk\FidelityFX\bin here (git-ignored), where scripts\play-nvidia.ps1 looks for them; `rafx get-fsr` names
+# one under %LOCALAPPDATA%\rafx. They are AMD's, under AMD's licence (saved beside them: read it); this repository
+# does not carry them, so each person gets them from AMD directly. Each file is checked against the SHA-256 of the
 # copy this fork was tested with, and the game loads them only with AMD's valid signature.
 param(
     [string]$Tag = 'v2.4.0',
@@ -15,6 +15,7 @@ $base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-S
 # What the game loads, and the SHA-256 of the copies tested (FidelityFX SDK v2.4.0).
 $files = [ordered]@{
     'amd_fidelityfx_loader_dx12.dll'          = 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB'
+    'amd_fidelityfx_upscaler_dx12.dll'        = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE'
     'amd_fidelityfx_framegeneration_dx12.dll' = 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6'
 }
 

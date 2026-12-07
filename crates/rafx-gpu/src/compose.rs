@@ -92,12 +92,18 @@ float4 plane(Texture2D<float4> t, float4 source, float4 place, float2 uv) {
     }
     return t.SampleLevel(smooth_, sample_uv, 0);
 }
-[RootSignature(RS)]
-// Bit-level NaN/Inf-safe saturate (from aki-runtime 33c21b9 via ProjectLeonida/mandy a8d2f48):
-// plain saturate(NaN) evaluates to 0.0 (black specks / black sun).
+// Bit-level NaN/Inf scrubber: maps +/-Inf and NaN to 0.0 without clipping
+// highlights above 1.0 before translucent UI blending, while `clean1` clamps
+// the composed UNORM output into [0, 1].
+float finite1(float x) {
+    return (asuint(x) & 0x7FFFFFFFu) >= 0x7F800000u ? 0.0 : x;
+}
+float3 finite3(float3 x) {
+    return float3(finite1(x.r), finite1(x.g), finite1(x.b));
+}
 float clean1(float x) {
 #if CLEAN
-    return (asuint(x) & 0x7FFFFFFFu) > 0x7F800000u ? 1.0 : saturate(x);
+    return saturate(finite1(x));
 #else
     return saturate(x);
 #endif
@@ -125,21 +131,28 @@ static const float3x3 BT709_TO_BT2020 = {
 // over it at paper white, blended in linear light.
 float4 ps_pq(float4 s, float4 o) {
     float a = clean1(o.a);
-    float3 colour = a > 0 ? saturate(o.rgb / a) : 0;
+    float3 colour = a > 0 ? clean(o.rgb / a) : 0;
     float3 ui = mul(BT709_TO_BT2020, pow(colour, 2.2)) * (paper_white / 10000.0);
     float3 l = ui * a + pq_to_linear(clean(s.rgb)) * (1 - a);
     return float4(clean(linear_to_pq(l)), 1);
 }
+[RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = plane(scene, scene_source, scene_place, v.uv);
     if (pq != 0) {
         return ps_pq(s, has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0);
     }
+#if CLEAN
+    s.rgb = finite3(s.rgb);
+#endif
     // Preserve bright and saturated highlights. The overlay is blended only
     // afterwards, so opaque phone/interface pixels retain their own colour.
     float dark = saturate(1.0 - 2.0 * max(s.r, max(s.g, s.b)));
     s.rgb += shadow_lift * dark * dark;
     float4 o = has_over != 0 ? plane(over, over_source, over_place, v.uv) : 0;
+#if CLEAN
+    o.rgb = finite3(o.rgb);
+#endif
     return float4(clean(o.rgb + s.rgb * (1 - clean1(o.a))), 1);
 }
 // One plane alone, unclamped: what a copy into a swap chain of its family
@@ -150,7 +163,7 @@ float4 ps_single(V v) : SV_Target {
 }
 "#;
 
-/// Whether the composer's clamp keeps a NaN from coming out black
+/// Whether the composer's clamp scrubs NaN and +/-Inf to 0.0
 /// (`RAFX_COMPOSE_NAN=0`: plain `saturate`, as before).
 fn clean() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -826,6 +839,155 @@ mod tests {
             shown(Placement { source: Some([1, 0, 2, 1]), dest: None }),
             [0, 255, 0, 255, 0, 255, 0, 255]
         );
+    }
+
+    #[test]
+    fn clean_scrubs_nan_and_inf_to_zero_without_white_stipples_on_warp() {
+        use crate::indirect::tests::WarpHarness;
+        let mut gpu = WarpHarness::new().expect("a D3D12 WARP adapter");
+        let in_format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let out_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let composer = Composer::for_device(&gpu.device, out_format).unwrap();
+        let (readback, mapped, _) = gpu.shared_buffer(256);
+        // SAFETY: resources and views stay alive past submit_and_wait and formats match RTV/SRV.
+        unsafe {
+            let texture = |format: DXGI_FORMAT| {
+                let mut resource = None;
+                gpu.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 2,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut resource,
+                    )
+                    .unwrap();
+                resource.unwrap()
+            };
+            let base: ID3D12Resource = texture(in_format);
+            let overlay: ID3D12Resource = texture(in_format);
+            let output: ID3D12Resource = texture(out_format);
+            let rtvs: ID3D12DescriptorHeap = gpu
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 3,
+                    ..Default::default()
+                })
+                .unwrap();
+            let views: ID3D12DescriptorHeap = gpu
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let rtv_step = gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize;
+            let rtv = |i| D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: rtvs.GetCPUDescriptorHandleForHeapStart().ptr + i * rtv_step,
+            };
+            let l = &gpu.list;
+            for (i, resource) in [&base, &overlay, &output].iter().enumerate() {
+                gpu.device.CreateRenderTargetView(*resource, None, rtv(i));
+            }
+            let scenes = [
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0],
+                [0.5, 0.25, 0.125, 1.0],
+            ];
+            let overlays = [
+                [0.0, 0.0, 0.0, 0.0],
+                [f32::NAN, 0.0, 0.0, f32::NAN],
+            ];
+            for (i, colors) in [&scenes, &overlays].iter().enumerate() {
+                for (x, color) in colors.iter().enumerate() {
+                    let rect = windows::Win32::Foundation::RECT {
+                        left: x as i32,
+                        right: x as i32 + 1,
+                        top: 0,
+                        bottom: 1,
+                    };
+                    l.ClearRenderTargetView(rtv(i), color, Some(&[rect]));
+                }
+            }
+            let srv_step =
+                gpu.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            for (i, resource) in [&base, &overlay].iter().enumerate() {
+                gpu.device.CreateShaderResourceView(
+                    *resource,
+                    None,
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + i * srv_step,
+                    },
+                );
+            }
+            crate::barstat::rb(l, &[
+                crate::host::transition(&base, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                crate::host::transition(&overlay, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            ]);
+            l.OMSetRenderTargets(1, Some(&rtv(2)), false, None);
+            l.SetDescriptorHeaps(&[Some(views.clone())]);
+            l.SetGraphicsRootSignature(&composer.root);
+            l.SetPipelineState(&composer.pso);
+            let mut constants = [0u32; CONSTANTS as usize];
+            for (i, v) in Placement::WHOLE.uv(1, 1).into_iter().cycle().take(16).enumerate() {
+                constants[i] = v.to_bits();
+            }
+            constants[16] = 1;
+            l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
+            l.SetGraphicsRootDescriptorTable(1, views.GetGPUDescriptorHandleForHeapStart());
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l.RSSetViewports(&[D3D12_VIEWPORT { Width: 2.0, Height: 1.0, MaxDepth: 1.0, ..Default::default() }]);
+            l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, right: 2, top: 0, bottom: 1 }]);
+            l.DrawInstanced(3, 1, 0, 0);
+            crate::barstat::rb(l, &[crate::host::transition(
+                &output,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let destination = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: out_format,
+                            Width: 2,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let source = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&output),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            l.CopyTextureRegion(&destination, 0, 0, 0, &source, None);
+            gpu.submit_and_wait();
+            let actual = std::slice::from_raw_parts(mapped, 8);
+            // Pixel 0: NaN/+Inf/-Inf scene -> scrubbed to [0, 0, 0, 255] (never white).
+            assert_eq!(&actual[..4], &[0, 0, 0, 255], "non-finite scene must scrub to 0");
+            // Pixel 1: NaN overlay RGB & NaN alpha -> overlay scrubbed to transparent 0, preserving scene.
+            for (ch, expected) in actual[4..8].iter().zip([128u8, 64, 32, 255]) {
+                assert!(ch.abs_diff(expected) <= 1, "unexpected NaN overlay composite: {actual:?}");
+            }
+        }
     }
 }
 
