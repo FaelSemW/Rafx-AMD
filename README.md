@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="docs/rafx-logo.png" alt="Rafx-AMD — Dark Roxo Kuromi Edition" width="250">
+  <img src="docs/rafx-logo.png" alt="Rafx-AMD" width="250">
 </p>
 
-<h1 align="center">Rafx-AMD — Dark Roxo Kuromi Edition</h1>
+<h1 align="center">Rafx-AMD</h1>
 
 <p align="center">
   <strong>Camada de compatibilidade nativa Xbox Series X|S para Windows (Build Otimizada para AMD Radeon)</strong><br>
