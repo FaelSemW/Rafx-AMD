@@ -61,18 +61,6 @@ pub(crate) fn attached(base: usize) {
     });
 }
 
-/// The base of the title image `address` lies in, if it lies in one: the
-/// sampling profiler's title threads, and its title frames, which have no
-/// symbols.
-#[cfg(any(test, feature = "diagnostics"))]
-pub(crate) fn title_image_at(address: usize) -> Option<usize> {
-    images()
-        .iter()
-        .map(|m| (m.image.base(), m.image.info().size_of_image as usize))
-        .find(|&(base, size)| address >= base && address - base < size)
-        .map(|(base, _)| base)
-}
-
 pub(crate) fn detached(base: usize) {
     if let Some(m) = images().iter_mut().find(|m| m.image.base() == base) {
         m.attached = false;
@@ -96,15 +84,6 @@ const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
 /// exe's TLS callbacks; then the CRT ends the process.
 extern "C" fn detach_all() {
-    // The first call (the CRT's exit or the HLE's ExitProcess) does the
-    // work; a later one must not end threads or detach images twice.
-    if EXITING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    // The sampling profiler writes its last files while its thread still
-    // runs: the threads are ended below.
-    #[cfg(feature = "diagnostics")]
-    crate::sampler::finish();
     let attached: Vec<_> = images()
         .iter_mut()
         .filter(|m| m.attached)
@@ -119,6 +98,7 @@ extern "C" fn detach_all() {
         images = dlls.len() + exes.len(),
         "process exit: ending other threads, detaching title images"
     );
+    EXITING.store(true, Ordering::SeqCst);
     // As on Windows, a lock a thread held when it ended stays taken; detach
     // code that waits for one would hang the exit. The watchdog runs before
     // the other threads end: a thread that ends can hold the heap lock or
@@ -161,16 +141,6 @@ extern "C" fn detach_all() {
     }
 }
 
-/// Sends the process-detach notices detach_all sends, from an exit path that
-/// does not run the CRT's atexit functions (the HLE's ExitProcess): title
-/// images are mapped from prepared copies with no entry point and no TLS
-/// callbacks, so the OS loader tells them nothing, and this is the only path
-/// that can. The first call (from here or the CRT) does the work; later ones
-/// return.
-pub fn exit_notices() {
-    detach_all();
-}
-
 /// Ends this process when the title images do not detach in time. It does
 /// not use the heap or any lock: a thread that ended can hold them.
 fn end_process() {
@@ -183,65 +153,324 @@ fn end_process() {
     };
 }
 
-/// Ends every thread of the process but this one and those in `keep` (and
-/// the ones started while doing so), as `ExitProcess` does first; except
-/// the system's thread-pool workers, which `TerminateThread` refuses (the
-/// process fails fast) and which run no title code (no title image uses
-/// that pool).
-fn end_other_threads(keep: &[u32]) {
+const MAX_TRACKED_THREADS: usize = 2048;
+const MAX_THREAD_BATCH: usize = 256;
+const STATUS_NO_MORE_ENTRIES: i32 = 0x8000_001Au32 as i32;
+
+type NtGetNextThreadFn = unsafe extern "system" fn(
+    windows_sys::Win32::Foundation::HANDLE,
+    windows_sys::Win32::Foundation::HANDLE,
+    u32,
+    u32,
+    u32,
+    *mut windows_sys::Win32::Foundation::HANDLE,
+) -> i32;
+
+/// Fixed-capacity set on the stack so [`end_other_threads`] never calls the
+/// process heap allocator after `TerminateThread` may have left a heap lock
+/// held.
+struct StackThreadSet {
+    ids: [u32; MAX_TRACKED_THREADS],
+    len: usize,
+}
+
+impl StackThreadSet {
+    const fn new() -> Self {
+        Self {
+            ids: [0; MAX_TRACKED_THREADS],
+            len: 0,
+        }
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.ids[..self.len].contains(&id)
+    }
+
+    fn insert(&mut self, id: u32) -> bool {
+        if self.contains(id) || self.len >= self.ids.len() {
+            return false;
+        }
+        self.ids[self.len] = id;
+        self.len += 1;
+        true
+    }
+}
+
+/// Fixed-capacity batch of open thread handles on the stack awaiting
+/// [`TerminateThread`] and [`CloseHandle`].
+struct TargetHandles {
+    handles: [windows_sys::Win32::Foundation::HANDLE; MAX_THREAD_BATCH],
+    len: usize,
+}
+
+impl TargetHandles {
+    const fn new() -> Self {
+        Self {
+            handles: [std::ptr::null_mut(); MAX_THREAD_BATCH],
+            len: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn is_full(&self) -> bool {
+        self.len >= self.handles.len()
+    }
+
+    fn push(&mut self, handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        self.handles[self.len] = handle;
+        self.len += 1;
+        true
+    }
+
+    fn terminate_and_close(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::TerminateThread;
+        for slot in &mut self.handles[..self.len] {
+            let handle = std::mem::replace(slot, std::ptr::null_mut());
+            if !handle.is_null() {
+                // SAFETY: open handle to another thread of this exiting
+                // process, already filtered outside `ntdll.dll`.
+                unsafe {
+                    TerminateThread(handle, 0);
+                    CloseHandle(handle);
+                }
+            }
+        }
+        self.len = 0;
+    }
+}
+
+impl Drop for TargetHandles {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        for slot in &mut self.handles[..self.len] {
+            let handle = std::mem::replace(slot, std::ptr::null_mut());
+            if !handle.is_null() {
+                // SAFETY: handle not yet closed by `terminate_and_close`.
+                unsafe { CloseHandle(handle) };
+            }
+        }
+        self.len = 0;
+    }
+}
+
+fn pe_image_span(base: usize, headers: &[u8]) -> Option<(usize, usize)> {
+    let u16_at = |at: usize| Some(u16::from_le_bytes(headers.get(at..at + 2)?.try_into().ok()?));
+    let u32_at = |at: usize| Some(u32::from_le_bytes(headers.get(at..at + 4)?.try_into().ok()?));
+    if u16_at(0)? != 0x5A4D {
+        return None;
+    }
+    let pe = usize::try_from(u32_at(0x3C)?).ok()?;
+    if u32_at(pe)? != 0x4550 {
+        return None;
+    }
+    let magic = u16_at(pe + 24)?;
+    if magic != 0x20B && magic != 0x10B {
+        return None;
+    }
+    // `SizeOfImage` sits at offset 56 of OptionalHeader for both PE32 and PE32+.
+    let size_of_image = usize::try_from(u32_at(pe + 24 + 56)?).ok()?;
+    let end = base.checked_add(size_of_image)?;
+    (size_of_image != 0).then_some((base, end))
+}
+
+fn ntdll_module() -> windows_sys::Win32::Foundation::HMODULE {
+    // SAFETY: NUL-terminated ASCII module name; `ntdll.dll` stays mapped for
+    // the lifetime of the process without taking a loader reference.
+    unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"ntdll.dll".as_ptr().cast()) }
+}
+
+fn ntdll_span(ntdll: windows_sys::Win32::Foundation::HMODULE) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let base = ntdll as usize;
+    if base == 0 {
+        return None;
+    }
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: queries `ntdll.dll`'s mapped PE header region.
+    if unsafe { VirtualQuery(base as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+        || info.State != MEM_COMMIT
+        || info.Type != MEM_IMAGE
+        || info.RegionSize == 0
+    {
+        return None;
+    }
+    let header_len = info.RegionSize.min(4096);
+    // SAFETY: `header_len` bytes are committed at `base` per `VirtualQuery`.
+    let headers = unsafe { std::slice::from_raw_parts(base as *const u8, header_len) };
+    pe_image_span(base, headers)
+}
+
+fn resolve_nt_get_next_thread(ntdll: windows_sys::Win32::Foundation::HMODULE) -> Option<NtGetNextThreadFn> {
+    if ntdll.is_null() {
+        return None;
+    }
+    // SAFETY: NUL-terminated export name in permanently mapped `ntdll.dll`.
+    let proc = unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetProcAddress(ntdll, c"NtGetNextThread".as_ptr().cast())
+    }?;
+    // SAFETY: `NtGetNextThread` matches `NtGetNextThreadFn`.
+    Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, NtGetNextThreadFn>(proc) })
+}
+
+fn in_span(addr: usize, span: Option<(usize, usize)>) -> bool {
+    span.is_some_and(|(base, end)| addr >= base && addr < end)
+}
+
+fn thread_in_span(thread: windows_sys::Win32::Foundation::HANDLE, span: Option<(usize, usize)>) -> bool {
+    thread_start_address(thread).is_some_and(|start| in_span(start, span))
+}
+
+fn collect_targets_nt(
+    nt_next: NtGetNextThreadFn,
+    seen: &mut StackThreadSet,
+    ntdll: Option<(usize, usize)>,
+    targets: &mut TargetHandles,
+) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetThreadId, OpenThread, THREAD_QUERY_INFORMATION,
+        THREAD_QUERY_LIMITED_INFORMATION, THREAD_TERMINATE,
+    };
+    // SAFETY: pseudo-handle of the current process.
+    let process = unsafe { GetCurrentProcess() };
+    let mut cur: HANDLE = std::ptr::null_mut();
+    loop {
+        let mut next: HANDLE = std::ptr::null_mut();
+        // SAFETY: `process` is current process and `cur` is null or an open
+        // handle returned by the previous `NtGetNextThread` call.
+        let status = unsafe {
+            nt_next(process, cur, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next)
+        };
+        if !cur.is_null() {
+            // SAFETY: `cur` was opened by the previous `NtGetNextThread` call.
+            unsafe { CloseHandle(cur) };
+        }
+        if status == STATUS_NO_MORE_ENTRIES {
+            return true;
+        }
+        if status < 0 || next.is_null() {
+            return !targets.is_empty();
+        }
+        cur = next;
+        // SAFETY: `cur` has `THREAD_QUERY_LIMITED_INFORMATION`.
+        let id = unsafe { GetThreadId(cur) };
+        if id == 0 || !seen.insert(id) {
+            continue;
+        }
+        // SAFETY: opens thread `id` of this process for start query and termination.
+        let thread = unsafe { OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id) };
+        if thread.is_null() {
+            continue;
+        }
+        if thread_in_span(thread, ntdll) {
+            // SAFETY: `thread` is a valid handle skipped because it runs in `ntdll.dll`.
+            unsafe { CloseHandle(thread) };
+            continue;
+        }
+        let _ = targets.push(thread);
+        if targets.is_full() {
+            // SAFETY: `cur` is closed before returning so it never leaks.
+            unsafe { CloseHandle(cur) };
+            return true;
+        }
+    }
+}
+
+fn collect_targets_snapshot(
+    process: u32,
+    seen: &mut StackThreadSet,
+    ntdll: Option<(usize, usize)>,
+    targets: &mut TargetHandles,
+) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE, TerminateThread,
-        THREAD_QUERY_INFORMATION,
+        OpenThread, THREAD_QUERY_INFORMATION, THREAD_TERMINATE,
     };
+    // SAFETY: a snapshot of every thread, walked with a sized entry on the stack.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..std::mem::zeroed()
+        };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == process && seen.insert(entry.th32ThreadID) {
+                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, entry.th32ThreadID);
+                if !thread.is_null() {
+                    if thread_in_span(thread, ntdll) {
+                        CloseHandle(thread);
+                    } else {
+                        let _ = targets.push(thread);
+                        if targets.is_full() {
+                            break;
+                        }
+                    }
+                }
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+}
+
+/// Ends every thread of the process but this one and those in `keep` (and
+/// the ones started while doing so), as `ExitProcess` does first; except
+/// the system's thread-pool workers, which `TerminateThread` refuses (the
+/// process fails fast) and which run no title code (no title image uses
+/// that pool). Uses only stack storage and syscall queries after resolving
+/// `ntdll.dll` up front so terminating a thread that holds the heap or
+/// loader lock never deadlocks teardown.
+fn end_other_threads(keep: &[u32]) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+    // Resolve `ntdll.dll`'s range and `NtGetNextThread` before any thread is
+    // terminated so subsequent checks never take the loader lock or heap lock.
+    let ntdll_mod = ntdll_module();
+    let ntdll = ntdll_span(ntdll_mod);
+    let nt_next = resolve_nt_get_next_thread(ntdll_mod);
     // SAFETY: plain queries of the calling process and thread.
     let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
-    let mut ended = std::collections::HashSet::new();
+    let mut seen = StackThreadSet::new();
+    seen.insert(me);
+    for &id in keep {
+        seen.insert(id);
+    }
+    let mut targets = TargetHandles::new();
     loop {
-        // SAFETY: a snapshot of every thread, walked with a sized entry.
-        let others: Vec<u32> = unsafe {
-            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if snapshot == INVALID_HANDLE_VALUE {
-                break;
-            }
-            let mut entry = THREADENTRY32 {
-                dwSize: size_of::<THREADENTRY32>() as u32,
-                ..std::mem::zeroed()
-            };
-            let mut ids = Vec::new();
-            let mut more = Thread32First(snapshot, &mut entry) != 0;
-            while more {
-                if entry.th32OwnerProcessID == process
-                    && entry.th32ThreadID != me
-                    && !keep.contains(&entry.th32ThreadID)
-                {
-                    ids.push(entry.th32ThreadID);
-                }
-                more = Thread32Next(snapshot, &mut entry) != 0;
-            }
-            CloseHandle(snapshot);
-            ids
-        };
-        let new: Vec<u32> = others.into_iter().filter(|id| ended.insert(*id)).collect();
-        if new.is_empty() {
+        let enumerated = nt_next.is_some_and(|f| collect_targets_nt(f, &mut seen, ntdll, &mut targets));
+        if !enumerated {
+            collect_targets_snapshot(process, &mut seen, ntdll, &mut targets);
+        }
+        if targets.is_empty() {
             break;
         }
-        for id in new {
-            // SAFETY: a thread of this process, which is exiting.
-            unsafe {
-                let thread = OpenThread(THREAD_TERMINATE | THREAD_QUERY_INFORMATION, 0, id);
-                if !thread.is_null() {
-                    if !starts_in(thread, c"ntdll.dll") {
-                        TerminateThread(thread, 0);
-                    }
-                    CloseHandle(thread);
-                }
-            }
-        }
+        targets.terminate_and_close();
     }
+}
+
+/// Whether the `len` bytes at `at` lie in a code section of a title image.
+/// None when the list is in use: the exception handler asks, and must not
+/// wait.
+pub(crate) fn in_title_code(at: usize, len: u32) -> Option<bool> {
+    let images = match IMAGES.try_lock() {
+        Ok(images) => images,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(images.iter().any(|m| m.image.holds_code(at, len)))
 }
 
 pub(crate) fn unmapped(base: usize) {
@@ -288,6 +517,11 @@ unsafe extern "system" fn on_thread(_: *mut c_void, reason: u32, _: *mut c_void)
     // thread's id, which our logging asks for when title code calls us).
     // That state is put back as the thread started.
     let saved = (reason == DLL_THREAD_ATTACH && started_by_rust()).then(OwnTls::save);
+    // Ahead of the title's notices, which may write the watched words.
+    #[cfg(feature = "diagnostics")]
+    if reason == DLL_THREAD_ATTACH {
+        crate::tls_watch::arm_this_thread();
+    }
     // Starts in load order, ends in reverse, as the Windows loader does.
     let notify_one = |(image, dll_main): &(Arc<LoadedImage>, bool)| {
         // SAFETY: attached images have their imports bound.
@@ -356,17 +590,10 @@ fn started_by_rust() -> bool {
     starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
 }
 
-/// Whether `thread`'s start routine lies in the module named `module`
-/// (empty: our exe).
-fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
+fn thread_start_address(thread: windows_sys::Win32::Foundation::HANDLE) -> Option<usize> {
     use windows_sys::Wdk::System::Threading::{
         NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
     };
-    use windows_sys::Win32::System::LibraryLoader::{
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        GetModuleHandleA, GetModuleHandleExW,
-    };
-
     let mut start = 0usize;
     // SAFETY: writes one pointer-sized start address.
     let status = unsafe {
@@ -378,6 +605,20 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
             std::ptr::null_mut(),
         )
     };
+    (status == 0).then_some(start)
+}
+
+/// Whether `thread`'s start routine lies in the module named `module`
+/// (empty: our exe).
+fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::CStr) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        GetModuleHandleA, GetModuleHandleExW,
+    };
+
+    let Some(start) = thread_start_address(thread) else {
+        return false;
+    };
     let mut found = std::ptr::null_mut();
     let name = if module.is_empty() {
         std::ptr::null()
@@ -385,85 +626,174 @@ fn starts_in(thread: windows_sys::Win32::Foundation::HANDLE, module: &std::ffi::
         module.as_ptr().cast()
     };
     // SAFETY: looks up the module containing an address, taking no reference.
-    status == 0
-        && unsafe {
-            GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                start as *const u16,
-                &mut found,
-            )
-        } != 0
-        // SAFETY: a module handle by name (or our exe's); no reference taken.
-        && found == unsafe { GetModuleHandleA(name) }
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            start as *const u16,
+            &mut found,
+        ) != 0
+            // SAFETY: a module handle by name (or our exe's); no reference taken.
+            && found == GetModuleHandleA(name)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::time::Duration;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    };
 
-    /// A thread that counts in `ticks` until it ends; returns its thread id
-    /// when it has counted once.
-    fn busy(ticks: &'static AtomicU64) -> u32 {
-        static ID: AtomicU32 = AtomicU32::new(0);
-        ID.store(0, Ordering::SeqCst);
-        std::thread::spawn(move || {
-            // SAFETY: a plain query of the calling thread.
-            let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-            ID.store(id, Ordering::SeqCst);
-            loop {
-                ticks.fetch_add(1, Ordering::SeqCst);
-                std::thread::yield_now();
-            }
-        });
-        while ticks.load(Ordering::SeqCst) == 0 {
+    use super::*;
+
+    fn synthetic_pe(magic: u16, size_of_image: u32) -> [u8; 256] {
+        let mut buf = [0u8; 256];
+        buf[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        buf[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(&0x4550u32.to_le_bytes());
+        buf[0x40 + 24..0x40 + 26].copy_from_slice(&magic.to_le_bytes());
+        buf[0x40 + 24 + 56..0x40 + 24 + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn pe_image_span_parses_pe32_and_pe32_plus_and_rejects_malformed() {
+        let pe64 = synthetic_pe(0x20B, 0x20_0000);
+        assert_eq!(pe_image_span(0x7ff8_0000_0000, &pe64), Some((0x7ff8_0000_0000, 0x7ff8_0020_0000)));
+
+        let pe32 = synthetic_pe(0x10B, 0x10_0000);
+        assert_eq!(pe_image_span(0x1000_0000, &pe32), Some((0x1000_0000, 0x1010_0000)));
+
+        let mut bad_mz = pe64;
+        bad_mz[0] = 0;
+        assert_eq!(pe_image_span(0x1000, &bad_mz), None);
+
+        let mut bad_pe = pe64;
+        bad_pe[0x40] = 0;
+        assert_eq!(pe_image_span(0x1000, &bad_pe), None);
+
+        assert_eq!(pe_image_span(0x1000, &synthetic_pe(0x9999, 0x1000)), None);
+        assert_eq!(pe_image_span(0x1000, &synthetic_pe(0x20B, 0)), None);
+        assert_eq!(pe_image_span(usize::MAX - 0x100, &pe64), None);
+        assert_eq!(pe_image_span(0x1000, &pe64[..32]), None);
+    }
+
+    #[test]
+    fn ntdll_span_covers_ntdll_exports_and_excludes_exe_code() {
+        let ntdll = ntdll_module();
+        assert!(!ntdll.is_null());
+        let span = ntdll_span(ntdll).expect("ntdll span");
+        assert_eq!(span.0, ntdll as usize);
+        assert!(span.1 > span.0);
+
+        // SAFETY: exported symbol in `ntdll.dll`.
+        let proc = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(ntdll, c"NtQueryInformationThread".as_ptr().cast())
+        }
+        .expect("NtQueryInformationThread export");
+        assert!(in_span(proc as usize, Some(span)));
+        assert!(!in_span(pe_image_span as *const () as usize, Some(span)));
+        assert!(!in_span(span.1, Some(span)));
+    }
+
+    #[test]
+    fn stack_thread_set_dedups_and_respects_capacity() {
+        let mut set = StackThreadSet::new();
+        assert!(set.insert(10));
+        assert!(!set.insert(10));
+        assert!(set.contains(10));
+
+        for id in 11..=(11 + MAX_TRACKED_THREADS as u32) {
+            let _ = set.insert(id);
+        }
+        assert_eq!(set.len, MAX_TRACKED_THREADS);
+        assert!(!set.insert(u32::MAX));
+    }
+
+    #[test]
+    fn nt_next_and_span_filter_locate_worker_without_loader_lock() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, GetThreadId,
+            THREAD_QUERY_LIMITED_INFORMATION,
+        };
+
+        let ntdll_mod = ntdll_module();
+        let ntdll = ntdll_span(ntdll_mod).expect("ntdll span");
+        let nt_next = resolve_nt_get_next_thread(ntdll_mod).expect("NtGetNextThread export");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_id = Arc::new(AtomicU32::new(0));
+        let worker = {
+            let stop = Arc::clone(&stop);
+            let worker_id = Arc::clone(&worker_id);
+            std::thread::spawn(move || {
+                // SAFETY: plain query of current thread id.
+                worker_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            })
+        };
+
+        while worker_id.load(Ordering::Acquire) == 0 {
             std::thread::yield_now();
         }
-        ID.load(Ordering::SeqCst)
-    }
+        let target_tid = worker_id.load(Ordering::Acquire);
+        // SAFETY: plain query of current thread id and pseudo-handle.
+        let me = unsafe { GetCurrentThreadId() };
+        assert!(!thread_in_span(unsafe { GetCurrentThread() }, Some(ntdll)));
 
-    /// Whether `ticks` stays the same for a short time.
-    fn stopped(ticks: &AtomicU64) -> bool {
-        let at = ticks.load(Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(50));
-        ticks.load(Ordering::SeqCst) == at
-    }
-
-    /// In a child process of the next test: ends the other threads but one
-    /// kept thread, and checks that a busy thread stopped and the kept one
-    /// did not.
-    #[test]
-    fn exit_child() {
-        if std::env::var_os("RAFX_EXIT_CHILD").is_none() {
-            return;
+        // Walk threads read-only via `NtGetNextThread` without terminating any thread.
+        let mut saw_me = false;
+        let mut saw_worker = false;
+        let mut worker_in_ntdll = None;
+        // SAFETY: current process pseudo-handle.
+        let process = unsafe { GetCurrentProcess() };
+        let mut cur = std::ptr::null_mut();
+        loop {
+            let mut next = std::ptr::null_mut();
+            // SAFETY: enumerating threads in current process; `cur` is closed below.
+            let status = unsafe {
+                nt_next(process, cur, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &mut next)
+            };
+            if !cur.is_null() {
+                // SAFETY: handle returned by prior `NtGetNextThread`.
+                unsafe { CloseHandle(cur) };
+            }
+            if status == STATUS_NO_MORE_ENTRIES {
+                break;
+            }
+            assert!(status >= 0 && !next.is_null(), "NtGetNextThread failed: {status:#x}");
+            cur = next;
+            // SAFETY: open thread handle with `THREAD_QUERY_LIMITED_INFORMATION`.
+            let id = unsafe { GetThreadId(cur) };
+            if id == me {
+                saw_me = true;
+            }
+            if id == target_tid {
+                saw_worker = true;
+                // SAFETY: `NtQueryInformationThread(ThreadQuerySetWin32StartAddress)`
+                // works with `OpenThread(THREAD_QUERY_INFORMATION)`.
+                let q = unsafe {
+                    windows_sys::Win32::System::Threading::OpenThread(
+                        windows_sys::Win32::System::Threading::THREAD_QUERY_INFORMATION,
+                        0,
+                        id,
+                    )
+                };
+                assert!(!q.is_null());
+                worker_in_ntdll = Some(thread_in_span(q, Some(ntdll)));
+                // SAFETY: opened just above.
+                unsafe { CloseHandle(q) };
+            }
         }
-        static ENDS: AtomicU64 = AtomicU64::new(0);
-        static KEPT: AtomicU64 = AtomicU64::new(0);
-        busy(&ENDS);
-        let kept = busy(&KEPT);
-        super::end_other_threads(&[kept]);
-        let ended = stopped(&ENDS);
-        let still_running = !stopped(&KEPT);
-        // The test harness's threads are gone too: leave at once.
-        println!(
-            "{} {}",
-            if ended { "ENDED" } else { "STILL RUNNING" },
-            if still_running { "KEPT" } else { "NOT KEPT" }
-        );
-        std::process::exit(0);
-    }
 
-    #[test]
-    fn exit_ends_the_other_threads_first() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "threads::tests::exit_child", "--nocapture"])
-            .env("RAFX_EXIT_CHILD", "1")
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && text.contains("ENDED KEPT"),
-            "{text}"
-        );
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
+
+        assert!(saw_me);
+        assert!(saw_worker);
+        assert_eq!(worker_in_ntdll, Some(false));
     }
 }

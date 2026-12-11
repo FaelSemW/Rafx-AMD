@@ -1,27 +1,47 @@
 //! One tracing setup for every binary.
 //!
 //! Filter with `RAFX_LOG` (falls back to `RUST_LOG`), e.g.
-//! `RAFX_LOG=rafx_loader=trace,info`. Debug and trace output exist
-//! only in builds with the `diagnostics` feature; a plain release build
-//! logs info and above whatever the filter asks for.
+//! `RAFX_LOG=rafx_loader=trace,info`. A plain release build logs info
+//! and above whatever the filter asks for; a build with the `diagnostics`
+//! feature can log every level and by default logs the layer's own debug
+//! lines too.
 //!
-//! `RAFX_LOG_FILE=<path>`: every line is added to that file too, without
-//! colours (`rafx play` names one for each start).
+//! # Levels
 //!
-//! Lines are written by a thread of their own: the thread that logs only
-//! hands its formatted line over. Written where they were logged, every line
-//! was a write to the console's pipe on that thread, which a launcher that
-//! reads the pipe line by line (`play-nvidia.ps1`) held up when it fell
-//! behind: the submitting thread and the title's threads stood in a log
-//! call, and the frames' statistics, some eighty lines every five seconds,
-//! were a hitch of 30-40 ms in every five-second window (RTX 5060 Laptop,
-//! Ryzen 7 H 260). A line that finds the queue full is dropped and counted,
-//! never waited for. `RAFX_LOG_SYNC=1`: written where they are logged,
-//! as before.
+//! - `error`: something failed and has consequences the layer cannot
+//!   cover (the device is removed, a call with no fallback fails).
+//! - `warn`: something went wrong or is not supported and the layer fell
+//!   back in a way that may show (a feature refused, a file missing, a view
+//!   left null). Once per kind, with a count if it repeats; never for an
+//!   expected event.
+//! - `info`, what a release build shows: what is running (build, console,
+//!   title, device, the settings and switches in effect, the upscaler),
+//!   milestones (the world is running, the title exited), and the periodic
+//!   frame line with the presents' timing. A few dozen lines at the start,
+//!   then a few lines each report.
+//! - `debug`, what a diagnostics build shows: the periodic reports of
+//!   counters, once-per-kind notes, the debugging switches' states, and
+//!   events that come at most a few hundred times a run.
+//! - `trace`: one line per object, call or frame beyond that; shown only
+//!   when `RAFX_LOG` asks for it.
+//!
+//! # Form
+//!
+//! - A message starts with its subject and a colon (`copy queue: ...`,
+//!   `pipelines: ...`): the thing it is about, in plain words, not the
+//!   module, which the target already names.
+//! - Then what happened, in plain words. A report says what it counts and
+//!   over what (`per frame`, `since the last line`).
+//! - Every number has a label and a unit (`sent 12.3 MB/frame`,
+//!   `waited 0.4 ms`); identifiers are fields (`hash=...`).
+//! - No history and no commentary: no "as before", run names, or why the
+//!   code is as it is. That is for comments.
+//! - A count that shows a wrong premise when it is not 0 says `expected 0`.
+//! - A long report continues on lines indented two spaces; no line much
+//!   past 200 characters.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -34,181 +54,154 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
     LevelFilter::INFO
 };
 
-/// Lines waiting for the writing thread at most.
-const QUEUE: usize = 16_384;
+/// The filter without `RAFX_LOG`: info, and in a diagnostics build the
+/// debug lines of the layer's own crates (every target starting `rafx`).
+const DEFAULT: &str = if cfg!(feature = "diagnostics") {
+    "info,rafx=debug"
+} else {
+    "info"
+};
 
-/// Lines dropped because the queue was full, since the last time that was said.
-static DROPPED: AtomicU64 = AtomicU64::new(0);
-
-/// Lines handed to the writing thread, and lines it has written, since the
-/// start ([`flush`]).
-static QUEUED: AtomicU64 = AtomicU64::new(0);
-static WRITTEN: AtomicU64 = AtomicU64::new(0);
-
-/// Where a line goes.
-#[derive(Clone, Copy)]
-enum To {
-    Console,
-    File,
-}
-
-/// A formatted line on its way to the writing thread: sent when the layer is
-/// done writing it (dropped).
-struct Line {
-    to: To,
-    bytes: Vec<u8>,
-    queue: SyncSender<(To, Vec<u8>)>,
-}
-
-impl Write for Line {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Drop for Line {
-    fn drop(&mut self) {
-        if self.bytes.is_empty() {
-            return;
-        }
-        let bytes = std::mem::take(&mut self.bytes);
-        // (Counted before the send: the writing thread may write it at once.)
-        QUEUED.fetch_add(1, Ordering::Relaxed);
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = self.queue.try_send((self.to, bytes)) {
-            QUEUED.fetch_sub(1, Ordering::Relaxed);
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// Makes a [`Line`] for each event, for one destination.
-struct Queued {
-    to: To,
-    queue: SyncSender<(To, Vec<u8>)>,
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Queued {
-    type Writer = Line;
-    fn make_writer(&'a self) -> Line {
-        Line { to: self.to, bytes: Vec::with_capacity(256), queue: self.queue.clone() }
-    }
-}
-
-/// The writing thread: lines in the order they were handed over, to the
-/// console and the file; a note of lines dropped, when there were some.
-fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) {
-    let mut console = std::io::stderr();
-    while let Ok((to, bytes)) = lines.recv() {
-        match to {
-            To::Console => {
-                let _ = console.write_all(&bytes);
-            }
-            To::File => {
-                if let Some(file) = file.as_mut() {
-                    let _ = file.write_all(&bytes);
-                }
-            }
-        }
-        WRITTEN.fetch_add(1, Ordering::Release);
-        let dropped = DROPPED.swap(0, Ordering::Relaxed);
-        if dropped > 0 {
-            let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
-            let _ = console.write_all(note.as_bytes());
-            if let Some(file) = file.as_mut() {
-                let _ = file.write_all(note.as_bytes());
-            }
-        }
-    }
-}
-
-/// Waits, at most `most`, until every line handed to the writing thread
-/// before the call is written: for a process about to end itself
-/// (`TerminateProcess` on a lost GPU device), whose last lines, the reason
-/// among them, were otherwise lost with the thread. Without the writing
-/// thread (`RAFX_LOG_SYNC=1`) lines are written as they come: nothing to
-/// wait for.
-pub fn flush(most: std::time::Duration) {
-    let target = QUEUED.load(Ordering::Relaxed);
-    let start = std::time::Instant::now();
-    while WRITTEN.load(Ordering::Acquire) < target && start.elapsed() < most {
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-}
-
-pub fn init(default_level: &str) {
-    let filter = std::env::var("RAFX_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(default_level));
-    // (Opened again right after it was made: a virus scanner may hold a new
-    // file for a moment, so a refusal is tried again a few times.)
-    let open = |path: &std::ffi::OsString| {
-        let mut tries = 0;
-        loop {
-            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                Ok(file) => return Some(file),
-                Err(_) if tries < 20 => {
-                    tries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(e) => {
-                    eprintln!("RAFX_LOG_FILE: no log file ({e}); this run logs to this window only");
-                    return None;
-                }
-            }
-        }
-    };
-    let file = std::env::var_os("RAFX_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
-    let sync = std::env::var_os("RAFX_LOG_SYNC").is_some_and(|v| v == "1");
-    if !sync {
-        let (queue, lines) = std::sync::mpsc::sync_channel::<(To, Vec<u8>)>(QUEUE);
-        let has_file = file.is_some();
-        let writer_file = file;
-        let started = std::thread::Builder::new()
-            .name("rafx-log".to_owned())
-            .spawn(move || write_lines(lines, writer_file))
-            .is_ok();
-        if started {
-            let file_layer = has_file.then(|| {
-                tracing_subscriber::fmt::layer()
-                    .with_target(true)
-                    .with_ansi(false)
-                    .with_writer(Queued { to: To::File, queue: queue.clone() })
-            });
-            let _ = tracing_subscriber::registry()
-                .with(CAP)
-                .with(filter)
-                .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(Queued { to: To::Console, queue }))
-                .with(file_layer)
-                .try_init();
-            return;
-        }
-        // No thread for the lines: written where they are logged after all
-        // (the file was handed to the thread that did not start).
-        let file = std::env::var_os("RAFX_LOG_FILE").filter(|path| !path.is_empty()).and_then(|path| open(&path));
-        init_sync(filter, file);
-        return;
-    }
-    init_sync(filter, file);
-}
-
-/// Lines written where they are logged (`RAFX_LOG_SYNC=1`), as before.
-fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
-    let file = file.map(|file| {
-        tracing_subscriber::fmt::layer()
-            .with_target(true)
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
-    });
+pub fn init() {
+    let filter = filter(
+        std::env::var("RAFX_LOG").ok(),
+        std::env::var("RUST_LOG").ok(),
+    );
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
-        .with(file)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_writer(std::io::stderr),
+        )
         .try_init();
+}
+
+/// The filter `RAFX_LOG`'s value asks for, else `RUST_LOG`'s, else
+/// [`DEFAULT`]. Surrounding whitespace goes, as cmd keeps it (`set
+/// RAFX_LOG=info && ...` stores `"info "`, which the filter would read as a
+/// target named `info `), and an empty value is as unset (the filter reads
+/// it as no level at all, not even errors). A value that is set but does not
+/// parse is reported on stderr (tracing is not installed yet) before
+/// [`DEFAULT`] is used.
+fn filter(rafx: Option<String>, rust: Option<String>) -> EnvFilter {
+    filter_to(rafx, rust, &mut std::io::stderr())
+}
+
+/// [`filter`], with the warning for an unparseable value going to `warn`.
+/// Write errors are ignored so a closed or detached stderr (a GUI launch
+/// without a console) never turns a bad env value into a panic.
+fn filter_to(rafx: Option<String>, rust: Option<String>, warn: &mut impl Write) -> EnvFilter {
+    let Some(v) = [rafx, rust]
+        .into_iter()
+        .flatten()
+        .map(|v| v.trim().to_owned())
+        .find(|v| !v.is_empty())
+    else {
+        return EnvFilter::new(DEFAULT);
+    };
+    EnvFilter::try_new(&v).unwrap_or_else(|_| {
+        let _ = writeln!(
+            warn,
+            "rafx: RAFX_LOG/RUST_LOG value {v:?} could not be parsed; using the default filter"
+        );
+        EnvFilter::new(DEFAULT)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT, filter, filter_to};
+    use std::io::Write;
+    use tracing_subscriber::filter::LevelFilter;
+
+    fn read(rafx: Option<&str>, rust: Option<&str>) -> String {
+        filter(rafx.map(str::to_owned), rust.map(str::to_owned)).to_string()
+    }
+
+    #[test]
+    fn an_empty_value_is_as_unset() {
+        assert_eq!(read(Some(""), None), DEFAULT);
+        assert_eq!(read(Some("  "), None), DEFAULT);
+        assert_eq!(read(Some(""), Some("warn")), "warn");
+        let off = filter(Some(String::new()), None).max_level_hint();
+        assert_ne!(
+            off,
+            Some(LevelFilter::OFF),
+            "an empty RAFX_LOG must not silence every line"
+        );
+    }
+
+    #[test]
+    fn the_spaces_cmd_keeps_are_not_part_of_the_filter() {
+        assert_eq!(read(Some("info "), None), "info");
+        assert_eq!(
+            read(Some("rafx_loader=trace,info "), None),
+            "rafx_loader=trace,info"
+        );
+        assert_eq!(read(None, Some(" debug\r")), "debug");
+    }
+
+    #[test]
+    fn rafx_log_wins_over_rust_log() {
+        assert_eq!(read(Some("warn"), Some("trace")), "warn");
+        assert_eq!(read(None, Some("trace")), "trace");
+        assert_eq!(read(None, None), DEFAULT);
+    }
+
+    fn read_warning(rafx: Option<&str>, rust: Option<&str>) -> (String, String) {
+        let mut buf = Vec::new();
+        let f = filter_to(rafx.map(str::to_owned), rust.map(str::to_owned), &mut buf);
+        (f.to_string(), String::from_utf8(buf).expect("UTF-8 warning"))
+    }
+
+    #[test]
+    fn an_unparseable_value_warns_and_falls_back_to_default() {
+        let (filter, warning) = read_warning(Some("rafx_gpu=trac"), None);
+        assert_eq!(filter, DEFAULT);
+        assert!(warning.contains("\"rafx_gpu=trac\""));
+        assert!(warning.contains("default filter"));
+    }
+
+    #[test]
+    fn the_selected_value_is_the_one_reported() {
+        // RAFX_LOG wins, so a good RUST_LOG does not rescue a bad RAFX_LOG.
+        let (filter, warning) = read_warning(Some("rafx_gpu=trac"), Some("warn"));
+        assert_eq!(filter, DEFAULT);
+        assert!(warning.contains("rafx_gpu=trac"));
+        // A bad RUST_LOG behind an unset RAFX_LOG is reported too.
+        let (_, warning) = read_warning(Some(" "), Some("rafx_gpu=trac"));
+        assert!(warning.contains("rafx_gpu=trac"));
+    }
+
+    #[test]
+    fn unset_empty_and_valid_values_do_not_warn() {
+        for (rafx, rust) in [
+            (None, None),
+            (Some(""), None),
+            (Some("  "), Some("")),
+            (Some("info "), None),
+            (None, Some("warn")),
+        ] {
+            let (_, warning) = read_warning(rafx, rust);
+            assert!(warning.is_empty(), "{rafx:?}/{rust:?} warned: {warning}");
+        }
+    }
+
+    #[test]
+    fn the_warning_survives_a_broken_stderr() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // Must not panic when stderr is closed.
+        let f = filter_to(Some("rafx_gpu=trac".into()), None, &mut Broken);
+        assert_eq!(f.to_string(), DEFAULT);
+    }
 }

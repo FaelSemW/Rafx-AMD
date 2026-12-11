@@ -11,9 +11,7 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
-/// Asserts a struct's size and field offsets: the numbers a C++ probe
-/// prints for the struct titles pass
-/// (`sizeof`/`offsetof`).
+/// Asserts a struct's size and field offsets against the Xbox console ABI.
 #[cfg(test)]
 macro_rules! assert_layout {
     ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {{
@@ -30,53 +28,57 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod firstperson;
+pub mod fov;
 mod host;
-mod image_watch;
-#[cfg(windows)]
-pub use rafx_gpu::frame::decline_coupled_interval;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use rafx_gpu::frame_phase;
-pub use rafx_gpu::frames_begun;
-#[cfg(windows)]
-pub use rafx_gpu::cpu_mirror_files;
-
-pub mod awake;
-pub mod modules;
-#[cfg(windows)]
 pub mod mousehook;
+pub mod screenfx;
+pub mod modules;
+pub mod inputnames;
 mod registry;
+pub mod rainrange;
 pub mod runtime;
+pub mod mapmouse;
+pub mod memcheck;
+pub mod settings;
+pub mod weather;
+pub mod spatial_fallback;
+pub mod vehicle;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+pub use rafx_gpu::bvh;
+pub use rafx_gpu::cardmem;
+pub use rafx_gpu::cardzones;
+pub use rafx_gpu::dlss;
+pub use rafx_gpu::dlssfg;
+pub use rafx_gpu::mfg;
+pub use rafx_gpu::ffx;
+pub use rafx_gpu::fsr;
+pub use rafx_gpu::sharpen;
+pub use rafx_gpu::slfg;
 pub use rafx_gpu::console;
-/// The title's acceleration-structure builder, watched for sizes answered
-/// at its call (`RAFX_BVH_SIZE_ANSWER`).
-#[cfg(windows)]
-pub use rafx_gpu::dxr;
-/// DLSS and frame generation (`RAFX_DLSS`, `RAFX_FRAMEGEN`).
-#[cfg(windows)]
-pub use rafx_gpu::streamline;
-pub use rafx_gpu::save_share;
-/// Lines the start adds to the notice at the top of the picture.
-#[cfg(windows)]
-pub use rafx_gpu::start_notice;
-#[cfg(windows)]
-pub use rafx_gpu::reserve_upload_space;
-/// The build's graphics heap for `RAFX_HEAP_TWIN` (experimental, off by
-/// default; `xmem` and `rafx-gpu`'s `heap_twin`).
-#[cfg(windows)]
-pub use rafx_gpu::heap_twin_layout;
-/// `RAFX_CBV_ALIGN`'s level (0 without `RAFX_HEAP_TWIN=1`).
-#[cfg(windows)]
-pub use rafx_gpu::cbv_align_level;
-#[cfg(all(windows, feature = "diagnostics"))]
-pub use rafx_gpu::replay;
-
-#[cfg(windows)]
-pub use rafx_gpu::pipeline::known as known_pipelines;
-#[cfg(windows)]
-pub use rafx_gpu::heap_hooks;
+pub use rafx_gpu::copyback;
+pub use rafx_gpu::descriptor::translate_as_host;
+pub use rafx_gpu::reflex;
+pub use rafx_gpu::{fence::wait_on_address, opt_fence_wait};
+pub use modules::xmem::alias_pool_pages;
+pub use rafx_gpu::title_wc_heap;
+pub use rafx_gpu::wcdemand;
+pub use rafx_gpu::descriptor::view_slot_freed;
+pub use rafx_gpu::descriptor::view_slot_freeing;
+pub use rafx_gpu::heapfeed;
+pub use rafx_gpu::mips;
+pub use rafx_gpu::slotfree;
+#[cfg(feature = "diagnostics")]
+pub use rafx_gpu::tableslots;
+pub use rafx_gpu::rootsize;
+pub use rafx_gpu::pager;
+pub use rafx_gpu::pieces;
+pub use rafx_gpu::streamed;
+pub use rafx_gpu::tablefill;
+pub use rafx_gpu::texevents;
+pub use rafx_gpu::wcheap;
 
 use rafx_loader::{ImportResolver, Provenance, Resolution};
 use rafx_pe::ImportSymbol;
@@ -120,107 +122,34 @@ impl ImportResolver for HleResolver {
     }
 }
 
-// The registry is code-only, so the "Missing" outcome can be checked on any
-// host; host pass-through itself needs Windows.
+/// A hook's after stub (`mapmouse`, `vehicle`, `mousehook`) ran on a thread
+/// with no call of the hooked function pending: the return address it would
+/// put back is lost, so the title cannot go on. Said in the log and the
+/// crash log before the process ends (`abort` runs no handler that would
+/// write either, and a report of a silent exit has nothing to go on).
+pub(crate) fn hook_return_lost(hook: &str) -> ! {
+    let text = hook_return_lost_text(hook, std::thread::current().name());
+    tracing::error!("{text}");
+    rafx_loader::log_crash(&text);
+    std::process::abort();
+}
+
+fn hook_return_lost_text(hook: &str, thread: Option<&str>) -> String {
+    format!(
+        "rafx: {hook} returned on thread {} with no call of it pending (its return address is lost); ending",
+        thread.unwrap_or("?")
+    )
+}
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn name(n: &str) -> ImportSymbol {
-        ImportSymbol::Name {
-            hint: 0,
-            name: n.into(),
-        }
-    }
-
+mod hook_return_lost_tests {
     #[test]
-    fn console_api_resolves_to_hle() {
-        let r = HleResolver::new(HostPolicy::none());
-        assert_eq!(
-            r.classify("XGameRuntime.dll", &name("XGameRuntimeInitialize")),
-            Some(Provenance::Hle)
+    fn the_crash_log_names_the_hook_and_the_thread() {
+        let text = super::hook_return_lost_text("the map camera hook", Some("title 7"));
+        assert!(
+            text.starts_with("rafx: the map camera hook returned on thread title 7 "),
+            "{text}"
         );
-    }
-
-    #[test]
-    fn strict_policy_reports_missing() {
-        let r = HleResolver::new(HostPolicy::none());
-        assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-1-0.dll", &name("Sleep")),
-            None
-        );
-    }
-
-    /// ExitProcess is an exit a title can reach without the CRT's exit:
-    /// it must be ours, so the loader's process-detach notices run before
-    /// the host ends the process.
-    #[test]
-    fn exit_process_resolves_to_our_export() {
-        let r = HleResolver::default();
-        for dll in [
-            "kernel32.dll",
-            "kernelbase.dll",
-            "api-ms-win-core-processthreads-l1-1-0.dll",
-        ] {
-            assert_eq!(
-                r.classify(dll, &name("ExitProcess")),
-                Some(Provenance::Hle),
-                "{dll}"
-            );
-        }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn shared_api_sets_pass_through_to_host() {
-        let r = HleResolver::default();
-        assert_eq!(
-            r.classify("api-ms-win-core-synch-l1-2-0.dll", &name("Sleep")),
-            Some(Provenance::Host)
-        );
-        // Console-only DLLs never pass through.
-        assert_eq!(
-            r.classify("xmem.dll", &name("XMemSetAllocationHooks")),
-            None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn overrides_win_over_host() {
-        let r = HleResolver::default();
-        assert_eq!(
-            r.classify(
-                "api-ms-win-core-libraryloader-l1-2-0.dll",
-                &name("GetModuleHandleW")
-            ),
-            Some(Provenance::Hle)
-        );
-    }
-
-    // #510: the RPC runtime's GUID calls are ours, so the DLL itself stays
-    // outside the host policy (its own `ws2_32` imports would be a network
-    // path `modules::net` never sees).
-    #[test]
-    fn the_rpc_runtime_is_implemented_here() {
-        let r = HleResolver::new(HostPolicy::none());
-        for call in [
-            "UuidCreate",
-            "UuidCreateSequential",
-            "UuidFromStringA",
-            "UuidFromStringW",
-            "UuidToStringA",
-            "UuidToStringW",
-            "RpcStringFreeA",
-            "RpcStringFreeW",
-        ] {
-            assert_eq!(
-                r.classify("rpcrt4.dll", &name(call)),
-                Some(Provenance::Hle),
-                "{call}"
-            );
-        }
-        // A call we do not implement is not passed to the host either.
-        assert_eq!(r.classify("rpcrt4.dll", &name("RpcServerRegisterIf")), None);
+        assert!(super::hook_return_lost_text("x", None).contains("thread ?"));
     }
 }

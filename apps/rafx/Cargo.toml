@@ -1,6 +1,6 @@
 [package]
 name = "rafx"
-description = "Rafx GUI launcher and command-line front end: configure, precompile, and run."
+description = "Command-line front end: inspect, census, convert, run."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,43 +14,38 @@ rafx-loader.workspace = true
 rafx-hle.workspace = true
 rafx-shader = { workspace = true, features = ["host"] }
 rafx-game.workspace = true
-rafx-formats.workspace = true
+# Only for the diagnostics build's counting allocator (`main.rs` `HEAP`).
+rafx-gpu.workspace = true
+mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+iced-x86.workspace = true
 memchr.workspace = true
-zlib-rs.workspace = true
 clap.workspace = true
 walkdir.workspace = true
-# The settings file written beside itself, then put in its place (`play::write_whole`).
-tempfile.workspace = true
-
-[build-dependencies]
-zlib-rs.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-# The main monitor's size, for the output size's default (`native_1440p::size`), and the Win32 GUI launcher.
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_Security", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_Com"] }
+rafx-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_SystemInformation"] }
 
 [features]
+next-amd = []
+next-nvidia = []
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [
     "rafx-core/diagnostics",
+    "rafx-gpu/diagnostics",
     "rafx-hle/diagnostics",
     "rafx-loader/diagnostics",
     "rafx-shader/diagnostics",
 ]
-# The A/B switches (`RAFX_AB`) in a build without the rest of diagnostics.
-ab = ["rafx-hle/ab"]
-# The benchmark kit's remote block (`RAFX_REMOTE`), a benchmark tool through which
-# an outside program reads and writes the game's state. Off by default; never in a
-# release build.
-bench-remote = ["rafx-hle/bench-remote"]
-# The frame recorder (`RAFX_RECORD`): in the plain release build too, as nothing is hooked
-# without the variable. `--no-default-features` leaves it out. Replaying a capture needs `diagnostics`.
-record = ["rafx-hle/record"]
-default = ["record"]
+# A Tracy profiler client (`rafx-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["rafx-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`rafx-gpu` `aftermath.rs`, `RAFX_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["rafx-hle/aftermath"]
 
 [lints]
 workspace = true

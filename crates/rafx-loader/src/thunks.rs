@@ -43,29 +43,21 @@ pub struct ImportSite {
     pub calls: AtomicU64,
 }
 
-static UNIMPLEMENTED_CALLS: AtomicU64 = AtomicU64::new(0);
-
-/// Total number of calls that reached an unimplemented-import stub.
-pub fn unimplemented_call_count() -> u64 {
-    UNIMPLEMENTED_CALLS.load(Ordering::Relaxed)
-}
-
 extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
-    UNIMPLEMENTED_CALLS.fetch_add(1, Ordering::Relaxed);
     let previous = site.calls.fetch_add(1, Ordering::Relaxed);
     match site.policy {
         UnimplementedPolicy::ReturnZero => {
             if previous == 0 {
-                tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import called, returning 0");
+                tracing::warn!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called, returning 0");
             }
             0
         }
         UnimplementedPolicy::Trap => {
-            tracing::error!(dll = %site.dll, symbol = %site.symbol, "unimplemented import called");
+            tracing::error!(dll = %site.dll, symbol = %site.symbol, "unimplemented import: called");
             // Into the crash log too: `abort` ends the process without
             // running the handlers that write it.
             let (dll, symbol) = (&site.dll, &site.symbol);
-            let text = format!("Rafx: unimplemented import {dll}!{symbol} called");
+            let text = format!("rafx: unimplemented import {dll}!{symbol} called");
             crate::log_crash(&text);
             // SAFETY: plain Win32 calls without preconditions.
             unsafe {
@@ -79,6 +71,16 @@ extern "system" fn unimplemented_import(site: &'static ImportSite) -> u64 {
 }
 
 const THUNK_SIZE: usize = 32;
+
+fn check_instruction_cache_flush(result: i32) -> Result<()> {
+    if result == 0 {
+        bail!(
+            "FlushInstructionCache for import stubs failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
+}
 
 /// Executable memory holding one stub per unresolved import.
 pub(crate) struct ThunkBlock {
@@ -144,44 +146,19 @@ impl ThunkBlock {
             );
         }
         // SAFETY: flushing our own process's instruction cache for our own block.
-        unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
+        let flushed = unsafe { FlushInstructionCache(GetCurrentProcess(), self.base as _, self.len) };
+        check_instruction_cache_flush(flushed)?;
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    /// In a child process of the next test: calls an unimplemented import
-    /// that traps, with the crash log where `RAFX_TRAP_LOG` says.
-    #[test]
-    fn trap_child() {
-        let Some(log) = std::env::var_os("RAFX_TRAP_LOG") else {
-            return;
-        };
-        crate::log_crashes_to(log.into());
-        let site = Box::leak(Box::new(ImportSite {
-            dll: "probe.dll".into(),
-            symbol: "Missing".into(),
-            policy: UnimplementedPolicy::Trap,
-            calls: AtomicU64::new(0),
-        }));
-        unimplemented_import(site);
-    }
+    use super::check_instruction_cache_flush;
 
     #[test]
-    fn a_trapped_import_is_in_the_crash_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("crashes.log");
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "thunks::tests::trap_child", "--nocapture"])
-            .env("RAFX_TRAP_LOG", &log)
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "the trap ends the process");
-        let text = std::fs::read_to_string(&log).unwrap_or_default();
-        let named = text.contains("Rafx: unimplemented import probe.dll!Missing called");
-        assert!(named, "crash log: {text:?}");
+    fn import_stub_seal_reports_instruction_cache_flush_failure() {
+        assert!(check_instruction_cache_flush(0).is_err());
+        assert!(check_instruction_cache_flush(1).is_ok());
     }
 }

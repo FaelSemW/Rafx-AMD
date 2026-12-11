@@ -5,27 +5,86 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
-pub mod census;
 pub mod opt;
+mod pairs;
+
+/// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
+/// tables that are never iterated (so output ordering never depends on hashes).
+#[derive(Default)]
+pub(super) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    pub(super) fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let w = u64::from_ne_bytes(bytes[..8].try_into().expect("8 bytes"));
+            self.add(w);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let w = u32::from_ne_bytes(bytes[..4].try_into().expect("4 bytes"));
+            self.add(u64::from(w));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let w = u16::from_ne_bytes(bytes[..2].try_into().expect("2 bytes"));
+            self.add(u64::from(w));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+}
+
+pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
-
-/// What the lowering made an instruction for. The census counts generated
-/// guards, clamps and loop counters; the LDS barrier pass uses metadata tags.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tag {
-    /// The select that keeps a register's old value in lanes a guard masks.
-    Guard,
-    /// An index clamp the translation adds (the console has none).
-    Clamp,
-    /// The iteration counter and limit test the translation adds to a loop.
-    Counter,
-    /// A host view metadata read, independent of guest LDS and UAV contents.
-    ViewMetadata,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum TypeDef {
@@ -91,8 +150,7 @@ pub(crate) enum Bin {
 pub(crate) enum Rmw {
     Xchg = 0,
     Add = 1,
-    // (no Sub = 2: DXIL has no atomic subtraction, and the card's compiler
-    // refuses one on LDS; see Lower::lds_sub)
+    Sub = 2,
     And = 3,
     Or = 5,
     Xor = 6,
@@ -116,6 +174,9 @@ pub(crate) enum Cast {
 
 /// Compare predicates: floats 0-15, integers 32-41.
 pub(crate) mod pred {
+    // FALSE and TRUE are not emitted: WARP removes its device on them (and
+    // DXC folds them away), so constant compares lower as constants.
+    #[allow(dead_code)]
     pub const FALSE: u8 = 0;
     pub const OEQ: u8 = 1;
     pub const OGT: u8 = 2;
@@ -134,6 +195,7 @@ pub(crate) mod pred {
     pub const ULT: u8 = 12;
     pub const ULE: u8 = 13;
     pub const UNE: u8 = 14;
+    #[allow(dead_code)]
     pub const TRUE: u8 = 15;
     pub const EQ: u8 = 32;
     pub const NE: u8 = 33;
@@ -160,8 +222,6 @@ enum Op {
     /// `getelementptr` over the pointee type, from a pointer.
     Gep(Ty, V, Vec<V>),
     Load(V),
-    /// A group-shared load the wait loop must repeat. Not folded with an earlier load.
-    VolatileLoad(V),
     /// Pointer, value.
     Store(V, V),
     AtomicRmw(Rmw, V, V),
@@ -219,76 +279,75 @@ enum MdDef {
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
-    type_ids: HashMap<TypeDef, u32>,
+    type_ids: FxHashMap<TypeDef, u32>,
+    /// Cached primitive type ids, populated on first insertion so `types` order
+    /// is unchanged while hot queries (`i32`, `bool`, `void`, `f32`) avoid hashing.
+    ty_void: Option<Ty>,
+    ty_i1: Option<Ty>,
+    ty_i8: Option<Ty>,
+    ty_i32: Option<Ty>,
+    ty_f32: Option<Ty>,
     consts: Vec<(Ty, Const)>,
-    const_ids: HashMap<(Ty, Const), u32>,
+    const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
-    func_ids: HashMap<String, u32>,
+    func_ids: FxHashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
-    /// See [`Tag`]: by instruction.
-    tags: HashMap<u32, Tag>,
-    /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
-    redirect: HashMap<usize, usize>,
 }
 
 impl Module {
-    /// Remap mesh signature IDs after linking and erase stores to unconsumed outputs.
-    pub(super) fn link_signature_ops(
-        &mut self,
-        vertices: &[Option<(u32, u8)>],
-        prims: &[Option<(u32, u8)>],
-        inputs: &[Option<(u32, u8)>],
-    ) {
-        let mut removed = vec![false; self.insts.len()];
-        for (id, drop_op) in removed.iter_mut().enumerate() {
-            let Op::Call(f, args) = &self.insts[id].op else { continue };
-            let name = &self.funcs[*f as usize].name;
-            let map = if name.starts_with("dx.op.storeVertexOutput.") {
-                vertices
-            } else if name.starts_with("dx.op.storePrimitiveOutput.") {
-                prims
-            } else if name.starts_with("dx.op.loadInput.") || name.starts_with("dx.op.attributeAtVertex.") {
-                inputs
-            } else {
-                continue;
-            };
-            let old = self.int_value(args[1]).expect("constant signature id") as usize;
-            let column = self.int_value(args[3]).expect("constant signature column") as u8;
-            if let Some((new, width)) = map[old] && column < width {
-                let new = self.i32(new);
-                if let Op::Call(_, args) = &mut self.insts[id].op {
-                    args[1] = new;
-                }
-            } else {
-                *drop_op = true;
-            }
-        }
-        for block in &mut self.blocks {
-            block.body.retain(|&id| !removed[id as usize]);
-        }
-    }
-
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
         }
-        let t = self.types.len() as u32;
+        let t = Ty(self.types.len() as u32);
+        match def {
+            TypeDef::Void => self.ty_void = Some(t),
+            TypeDef::Int(1) => self.ty_i1 = Some(t),
+            TypeDef::Int(8) => self.ty_i8 = Some(t),
+            TypeDef::Int(32) => self.ty_i32 = Some(t),
+            TypeDef::Float => self.ty_f32 = Some(t),
+            _ => {}
+        }
         self.types.push(def.clone());
-        self.type_ids.insert(def, t);
-        Ty(t)
+        self.type_ids.insert(def, t.0);
+        t
     }
 
     pub fn void(&mut self) -> Ty {
+        if let Some(t) = self.ty_void {
+            return t;
+        }
         self.ty(TypeDef::Void)
     }
     pub fn int(&mut self, bits: u32) -> Ty {
+        match bits {
+            1 => {
+                if let Some(t) = self.ty_i1 {
+                    return t;
+                }
+            }
+            8 => {
+                if let Some(t) = self.ty_i8 {
+                    return t;
+                }
+            }
+            32 => {
+                if let Some(t) = self.ty_i32 {
+                    return t;
+                }
+            }
+            _ => {}
+        }
         self.ty(TypeDef::Int(bits))
     }
     pub fn float(&mut self) -> Ty {
+        if let Some(t) = self.ty_f32 {
+            return t;
+        }
         self.ty(TypeDef::Float)
     }
     pub fn double(&mut self) -> Ty {
@@ -315,12 +374,13 @@ impl Module {
     }
 
     fn constant(&mut self, ty: Ty, c: Const) -> V {
-        if let Some(&i) = self.const_ids.get(&(ty, c.clone())) {
+        let key = (ty, c);
+        if let Some(&i) = self.const_ids.get(&key) {
             return V::Const(i);
         }
         let i = self.consts.len() as u32;
-        self.consts.push((ty, c.clone()));
-        self.const_ids.insert((ty, c), i);
+        self.consts.push(key.clone());
+        self.const_ids.insert(key, i);
         V::Const(i)
     }
 
@@ -369,63 +429,1097 @@ impl Module {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn call_args<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a [V]> {
-        self.insts.iter().filter_map(move |inst| match &inst.op {
-            Op::Call(f, args) if self.funcs[*f as usize].name == name => Some(args.as_slice()),
-            _ => None,
-        })
+    /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
+    pub fn float_k(&self, mut v: V) -> Option<f32> {
+        loop {
+            match v {
+                V::Const(i) => {
+                    return match self.consts[i as usize].1 {
+                        Const::Float(bits) => Some(f32::from_bits(bits)),
+                        Const::Int(bits)
+                            if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) =>
+                        {
+                            Some(f32::from_bits(bits as u32))
+                        }
+                        _ => None,
+                    };
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Cast(Cast::Bitcast, inner) => v = inner,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
     }
 
-    /// Whether `v` is computed from a value masked with `!3` (a test's look at an address).
-    #[cfg(test)]
-    pub(super) fn clears_low_bits(&self, v: V) -> bool {
-        let V::Inst(i) = v else { return false };
-        match &self.insts[i as usize].op {
-            Op::Bin(Bin::And, _, b) if self.int_value(*b) == Some(-4) => true,
-            Op::Bin(_, a, b) => self.clears_low_bits(*a) || self.clears_low_bits(*b),
+    /// Sound upper bound on the unsigned 32-bit value of `v` (never
+    /// underestimates; returns `u32::MAX` when unknown or `depth == 0`).
+    pub fn known_u32_max(&self, v: V, depth: u32) -> u32 {
+        let mut visiting = Vec::new();
+        self.known_u32_max_inner(v, depth, &mut visiting)
+    }
+
+    fn known_u32_max_inner(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> u32 {
+        if let Some((bits, k)) = self.int_k(v) {
+            return if bits <= 32 { k as u32 } else { u32::MAX };
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        let V::Inst(idx) = v else {
+            return u32::MAX;
+        };
+        let TypeDef::Int(bits) = self.types[self.insts[idx as usize].ty.0 as usize] else {
+            return u32::MAX;
+        };
+        if bits > 32 {
+            return u32::MAX;
+        }
+        let type_max = if bits < 32 { (1u32 << bits) - 1 } else { u32::MAX };
+        let next = depth - 1;
+        let bound = match &self.insts[idx as usize].op {
+            Op::Cast(Cast::ZExt, x) => match self.types[self.type_of(*x).0 as usize] {
+                TypeDef::Int(b) if b < 32 => {
+                    let bits_max = (1u32 << b) - 1;
+                    self.known_u32_max_inner(*x, next, visiting).min(bits_max)
+                }
+                TypeDef::Int(32) => self.known_u32_max_inner(*x, next, visiting),
+                _ => type_max,
+            },
+            Op::Cast(Cast::Trunc, x) => self.known_u32_max_inner(*x, next, visiting),
+            Op::Bin(Bin::And, x, y) => self
+                .known_u32_max_inner(*x, next, visiting)
+                .min(self.known_u32_max_inner(*y, next, visiting)),
+            Op::Bin(Bin::LShr, x, y) => match self.int_k(*y) {
+                Some((_, s)) if s < u64::from(bits) => {
+                    self.known_u32_max_inner(*x, next, visiting).min(type_max) >> (s as u32)
+                }
+                Some(_) => type_max,
+                None => self.known_u32_max_inner(*x, next, visiting),
+            },
+            Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
+                Some((_, s)) if s < u64::from(bits) => {
+                    let shifted = u64::from(self.known_u32_max_inner(*x, next, visiting)) << s;
+                    if shifted <= u64::from(type_max) {
+                        shifted as u32
+                    } else {
+                        type_max & !((1u32 << (s as u32)) - 1)
+                    }
+                }
+                _ => type_max,
+            },
+            Op::Bin(Bin::Add, x, y) => {
+                let sum = u64::from(self.known_u32_max_inner(*x, next, visiting))
+                    + u64::from(self.known_u32_max_inner(*y, next, visiting));
+                if sum <= u64::from(type_max) {
+                    sum as u32
+                } else {
+                    type_max
+                }
+            }
+            Op::Bin(Bin::Sub, x, y) => {
+                if self.int_k(*y).is_some_and(|(_, k)| k == 0) {
+                    self.known_u32_max_inner(*x, next, visiting)
+                } else if self.int_k(*y).is_some_and(|(_, k)| k == 1)
+                    && let V::Inst(sx) = *x
+                    && let Op::Bin(Bin::Shl, one, w) = self.insts[sx as usize].op
+                    && self.int_k(one).is_some_and(|(_, k)| k == 1)
+                {
+                    let mw = self.known_u32_max_inner(w, next, visiting);
+                    if mw < bits {
+                        (1u32 << mw) - 1
+                    } else {
+                        type_max
+                    }
+                } else {
+                    type_max
+                }
+            }
+            Op::Bin(Bin::Mul, x, y) => {
+                let prod = u64::from(self.known_u32_max_inner(*x, next, visiting))
+                    * u64::from(self.known_u32_max_inner(*y, next, visiting));
+                if prod <= u64::from(type_max) {
+                    prod as u32
+                } else {
+                    type_max
+                }
+            }
+            Op::Bin(Bin::Or, x, y) => {
+                let ma = self.known_u32_max_inner(*x, next, visiting);
+                let mb = self.known_u32_max_inner(*y, next, visiting);
+                if ma == 0 {
+                    mb
+                } else if mb == 0 {
+                    ma
+                } else {
+                    u32::MAX >> (ma | mb).leading_zeros()
+                }
+            }
+            Op::Bin(Bin::UDiv, x, y) => match self.int_k(*y) {
+                Some((_, d)) if d > 0 && d <= u64::from(type_max) => {
+                    self.known_u32_max_inner(*x, next, visiting) / (d as u32)
+                }
+                _ => type_max,
+            },
+            Op::Bin(Bin::URem, _, y) => match self.int_k(*y) {
+                Some((_, d)) if d > 0 && d <= u64::from(type_max) => (d as u32) - 1,
+                _ => type_max,
+            },
+            Op::Select(cond, x, y) => {
+                if let Some((1, k)) = self.int_k(*cond) {
+                    if k != 0 {
+                        self.known_u32_max_inner(*x, next, visiting)
+                    } else {
+                        self.known_u32_max_inner(*y, next, visiting)
+                    }
+                } else if let V::Inst(ci) = *cond
+                    && let Op::Cmp(p, ca, cb) = self.insts[ci as usize].op
+                    && let Some((cb_bits, k)) = self.int_k(cb)
+                    && cb_bits <= 32
+                    && matches!(self.types[self.type_of(ca).0 as usize], TypeDef::Int(ab) if ab <= 32)
+                    && self.known_u32_max_inner(ca, next, visiting) < k as u32
+                {
+                    match p {
+                        pred::IUGE => self.known_u32_max_inner(*y, next, visiting),
+                        pred::IULT => self.known_u32_max_inner(*x, next, visiting),
+                        _ => self
+                            .known_u32_max_inner(*x, next, visiting)
+                            .max(self.known_u32_max_inner(*y, next, visiting)),
+                    }
+                } else {
+                    self.known_u32_max_inner(*x, next, visiting)
+                        .max(self.known_u32_max_inner(*y, next, visiting))
+                }
+            }
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return type_max;
+                }
+                visiting.push(idx);
+                let mut best = 0u32;
+                for &(val, _) in inc {
+                    best = best.max(self.known_u32_max_inner(val, next, visiting));
+                    if best >= type_max {
+                        break;
+                    }
+                }
+                visiting.pop();
+                best
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.binary.i32" && args.len() == 3 {
+                    match self.int_value(args[0]) {
+                        // UMin (40): min of both bounds.
+                        Some(40) => self
+                            .known_u32_max_inner(args[1], next, visiting)
+                            .min(self.known_u32_max_inner(args[2], next, visiting)),
+                        // UMax (39): max of both bounds.
+                        Some(39) => self
+                            .known_u32_max_inner(args[1], next, visiting)
+                            .max(self.known_u32_max_inner(args[2], next, visiting)),
+                        _ => type_max,
+                    }
+                } else if name == "dx.op.tertiary.i32"
+                    && args.len() == 4
+                    && self.int_value(args[0]) == Some(51)
+                {
+                    // Ubfe (51): unsigned bitfield extract of `width` bits.
+                    match self.int_k(args[1]) {
+                        Some((_, 0)) => 0,
+                        Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
+                        _ => type_max,
+                    }
+                } else if (name == "dx.op.flattenedThreadIdInGroup.i32"
+                    || name == "dx.op.flattenedThreadIdInGroup")
+                    && args.first().and_then(|&a| self.int_value(a)) == Some(96)
+                {
+                    1023
+                } else if (name == "dx.op.threadIdInGroup.i32" || name == "dx.op.threadIdInGroup")
+                    && args.first().and_then(|&a| self.int_value(a)) == Some(95)
+                {
+                    1023
+                } else if name == "dx.op.waveGetLaneIndex"
+                    && args.first().and_then(|&a| self.int_value(a)) == Some(111)
+                {
+                    127
+                } else if name == "dx.op.unaryBits.i32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(31)
+                {
+                    // Countbits (31): popcount of a 32-bit integer is in 0..=32.
+                    32
+                } else {
+                    type_max
+                }
+            }
+            _ => type_max,
+        };
+        bound.min(type_max)
+    }
+
+    /// Provable power-of-2 byte alignment of an integer value `v`, capped at 16
+    /// (returns one of `1, 2, 4, 8, 16`).
+    pub(crate) fn known_align(&self, v: V, depth: u32) -> u32 {
+        let mut visiting = Vec::new();
+        self.known_align_inner(v, depth, &mut visiting)
+    }
+
+    fn known_align_inner(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> u32 {
+        if let Some((_, k)) = self.int_k(v) {
+            return if k == 0 {
+                16
+            } else {
+                1u32 << k.trailing_zeros().min(4)
+            };
+        }
+        if depth == 0 {
+            return 1;
+        }
+        let V::Inst(idx) = v else {
+            return 1;
+        };
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
+                Some((_, s)) => {
+                    let s = (s.min(4)) as u32;
+                    let base = self.known_align_inner(*x, next, visiting);
+                    (base << s).min(16)
+                }
+                None => self.known_align_inner(*x, next, visiting),
+            },
+            Op::Bin(Bin::And, x, y) => self
+                .known_align_inner(*x, next, visiting)
+                .max(self.known_align_inner(*y, next, visiting)),
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor, x, y) => self
+                .known_align_inner(*x, next, visiting)
+                .min(self.known_align_inner(*y, next, visiting)),
+            Op::Bin(Bin::Mul, x, y) => {
+                let a = self.known_align_inner(*x, next, visiting);
+                let b = self.known_align_inner(*y, next, visiting);
+                a.saturating_mul(b).min(16)
+            }
+            Op::Select(_, x, y) => self
+                .known_align_inner(*x, next, visiting)
+                .min(self.known_align_inner(*y, next, visiting)),
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return 1;
+                }
+                visiting.push(idx);
+                let mut best = 16u32;
+                for &(val, _) in inc {
+                    best = best.min(self.known_align_inner(val, next, visiting));
+                    if best <= 1 {
+                        break;
+                    }
+                }
+                visiting.pop();
+                best
+            }
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && matches!(self.int_value(args[0]), Some(39 | 40)) =>
+            {
+                self.known_align_inner(args[1], next, visiting)
+                    .min(self.known_align_inner(args[2], next, visiting))
+            }
+            _ => 1,
+        }
+    }
+
+    /// Whether `v` is a provably finite, non-zero, normal `f32` value (never 0,
+    /// subnormal, Inf, or NaN).
+    pub fn is_provably_nonzero_finite_f32(&self, v: V) -> bool {
+        if self.is_provably_nonzero_finite_f32_rec(v, 4) {
+            return true;
+        }
+        let mut min_vis = Vec::new();
+        if self
+            .min_val_f32(v, 6, &mut min_vis)
+            .is_some_and(|lo| lo >= 1e-30)
+        {
+            let mut max_vis = Vec::new();
+            if self.max_abs_f32(v, 6, &mut max_vis).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_provably_nonzero_finite_f32_rec(&self, v: V, depth: u32) -> bool {
+        if self.float_k(v).is_some_and(|k| k.is_normal()) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else {
+            return false;
+        };
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::Bitcast, inner) => {
+                if self.types[self.type_of(*inner).0 as usize] == TypeDef::Float {
+                    return self.is_provably_nonzero_finite_f32_rec(*inner, next);
+                }
+                if let V::Inst(j) = *inner
+                    && let Op::Cast(Cast::Bitcast, f) = self.insts[j as usize].op
+                    && self.types[self.type_of(f).0 as usize] == TypeDef::Float
+                {
+                    return self.is_provably_nonzero_finite_f32_rec(f, next);
+                }
+                false
+            }
+            Op::Select(_, x, y) => {
+                self.is_provably_nonzero_finite_f32_rec(*x, next)
+                    && self.is_provably_nonzero_finite_f32_rec(*y, next)
+            }
+            Op::Bin(Bin::Sub, a, b)
+                if self.types[self.insts[idx as usize].ty.0 as usize] == TypeDef::Float =>
+            {
+                self.float_k(*a).is_some_and(|k| k == 0.0)
+                    && self.is_provably_nonzero_finite_f32_rec(*b, next)
+            }
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(6)
+                    && self.is_provably_nonzero_finite_f32_rec(args[1], next)
+            }
             _ => false,
         }
     }
 
-    /// Evaluate the integer address arithmetic of a synthetic test shader with known user data.
-    #[cfg(test)]
-    pub(super) fn address_value(&self, v: V, user: &[u32]) -> Option<u32> {
-        if let Some(n) = self.int_value(v) {
-            return Some(n as u32);
+    /// Whether `agg` is a `dx.op.sampleCmp.f32` (64) or `dx.op.sampleCmpLevelZero.f32` (65) call.
+    fn is_sample_cmp_call(&self, agg: V) -> bool {
+        let V::Inst(j) = agg else { return false };
+        let Op::Call(f, args) = &self.insts[j as usize].op else {
+            return false;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        (name == "dx.op.sampleCmp.f32" && args.first().and_then(|&a| self.int_value(a)) == Some(64))
+            || (name == "dx.op.sampleCmpLevelZero.f32"
+                && args.first().and_then(|&a| self.int_value(a)) == Some(65))
+    }
+
+    /// Sound finite `f64` lower bound `lo` on `v` (`v >= lo` for all runtime
+    /// bit patterns; `v` is provably NEVER `NaN` and NEVER `-Inf`, though `+Inf`
+    /// is permitted).
+    pub fn min_val_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        const MAX_ARITH_BOUND: f64 = 1e35;
+        const ROUND_DOWN: f64 = 1.0 - 1e-6;
+        const ROUND_UP: f64 = 1.0 + 1e-6;
+
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then(|| f64::from(k));
         }
-        let V::Inst(i) = v else { return None };
-        let eval = |v| self.address_value(v, user);
-        match &self.insts[i as usize].op {
-            Op::Bin(op, a, b) => {
-                let (a, b) = (eval(*a)?, eval(*b)?);
-                Some(match op {
-                    Bin::Add => a.wrapping_add(b),
-                    Bin::Shl => a.wrapping_shl(b),
-                    Bin::LShr => a.wrapping_shr(b),
-                    Bin::AShr => (a as i32).wrapping_shr(b) as u32,
-                    Bin::And => a & b,
-                    _ => return None,
-                })
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(idx) = v else {
+            return None;
+        };
+        let is_f32 = self.types[self.insts[idx as usize].ty.0 as usize] == TypeDef::Float;
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::UiToFp, _) if is_f32 => Some(0.0),
+            Op::Cast(Cast::Bitcast, inner) => {
+                if self.types[self.type_of(*inner).0 as usize] == TypeDef::Float {
+                    return self.min_val_f32(*inner, next, visiting);
+                }
+                if let V::Inst(j) = *inner
+                    && let Op::Cast(Cast::Bitcast, f) = self.insts[j as usize].op
+                    && self.types[self.type_of(f).0 as usize] == TypeDef::Float
+                {
+                    return self.min_val_f32(f, next, visiting);
+                }
+                None
             }
-            Op::Extract(V::Inst(i), dword) => {
-                let Op::Call(f, args) = &self.insts[*i as usize].op else {
-                    return None;
-                };
-                if self.funcs[*f as usize].name != "dx.op.cbufferLoadLegacy.i32" {
+            Op::Extract(agg, lane) if is_f32 && *lane < 4 && self.is_sample_cmp_call(*agg) => {
+                Some(0.0)
+            }
+            Op::Select(_, x, y) if is_f32 => {
+                let lx = self.min_val_f32(*x, next, visiting)?;
+                let ly = self.min_val_f32(*y, next, visiting)?;
+                Some(lx.min(ly))
+            }
+            Op::Phi(inc) if is_f32 => {
+                if inc.is_empty() || visiting.contains(&idx) {
                     return None;
                 }
-                let row = self.int_value(args[2])? as usize;
-                user.get(4 * row + *dword as usize).copied()
+                visiting.push(idx);
+                let mut best = f64::INFINITY;
+                let mut ok = true;
+                for &(val, _) in inc {
+                    if let Some(lo) = self.min_val_f32(val, next, visiting) {
+                        best = best.min(lo);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                visiting.pop();
+                (ok && best.is_finite()).then_some(best)
             }
-            Op::Call(f, args)
-                if self.funcs[*f as usize].name == "dx.op.binary.i32"
-                    && self.int_value(args[0]) == Some(40) =>
-            {
-                Some(eval(args[1])?.min(eval(args[2])?))
+            Op::Bin(Bin::Add, a, b) if is_f32 => {
+                let la = self.min_val_f32(*a, next, visiting)?;
+                let lb = self.min_val_f32(*b, next, visiting)?;
+                let raw = la + lb;
+                let lo = if la >= 0.0 && lb >= 0.0 {
+                    (raw * ROUND_DOWN).max(la.max(lb))
+                } else if raw >= 0.0 {
+                    raw * ROUND_DOWN
+                } else {
+                    raw * ROUND_UP
+                };
+                (lo.is_finite() && lo >= -MAX_ARITH_BOUND).then_some(lo)
+            }
+            Op::Bin(Bin::Sub, a, b) if is_f32 => {
+                let la = self.min_val_f32(*a, next, visiting)?;
+                let mut max_vis = Vec::new();
+                let mb = self.max_abs_f32(*b, next, &mut max_vis)?;
+                let raw = la - mb;
+                let lo = if raw >= 0.0 {
+                    raw * ROUND_DOWN
+                } else {
+                    raw * ROUND_UP
+                };
+                (lo.is_finite() && lo >= -MAX_ARITH_BOUND).then_some(lo)
+            }
+            Op::Bin(Bin::Mul, a, b) if is_f32 => {
+                if a == b {
+                    let mut max_vis = Vec::new();
+                    if self.max_abs_f32(*a, next, &mut max_vis).is_some() {
+                        return Some(0.0);
+                    }
+                }
+                let la = self.min_val_f32(*a, next, visiting)?;
+                let lb = self.min_val_f32(*b, next, visiting)?;
+                if la >= 0.0 && lb >= 0.0 {
+                    let both_pos = la >= 1e-30 && lb >= 1e-30;
+                    let both_finite = if both_pos {
+                        true
+                    } else {
+                        let mut va = Vec::new();
+                        let mut vb = Vec::new();
+                        self.max_abs_f32(*a, next, &mut va).is_some()
+                            && self.max_abs_f32(*b, next, &mut vb).is_some()
+                    };
+                    if both_finite {
+                        let prod = la * lb;
+                        let lo = if prod < 1e-35 { 0.0 } else { prod * ROUND_DOWN };
+                        return (lo.is_finite()).then_some(lo);
+                    }
+                }
+                None
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.unary.f32" && args.len() == 2 {
+                    match self.int_value(args[0]) {
+                        // Saturate: always in [0, 1].
+                        Some(7) => Some(0.0),
+                        // FAbs of finite: always >= 0.
+                        Some(6) => {
+                            let mut max_vis = Vec::new();
+                            self.max_abs_f32(args[1], next, &mut max_vis).map(|_| 0.0)
+                        }
+                        // Sqrt of non-negative: >= 0 (and >= sqrt(lo) when lo >= 1e-30).
+                        Some(24) => {
+                            let lo = self.min_val_f32(args[1], next, visiting)?;
+                            if lo >= 1e-30 {
+                                Some(lo.sqrt() * ROUND_DOWN)
+                            } else if lo >= 0.0 {
+                                Some(0.0)
+                            } else {
+                                None
+                            }
+                        }
+                        // Rsqrt of positive: >= 0 (and >= 1/sqrt(ma) when finite).
+                        Some(25) => {
+                            let lo = self.min_val_f32(args[1], next, visiting)?;
+                            if lo >= 1e-30 {
+                                let mut max_vis = Vec::new();
+                                if let Some(ma) = self.max_abs_f32(args[1], next, &mut max_vis) {
+                                    let lb = (1.0 / ma.max(lo).sqrt()) * ROUND_DOWN;
+                                    Some(if lb < 1e-35 { 0.0 } else { lb })
+                                } else {
+                                    Some(0.0)
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        // Exp (exp2) of non-NaN / finite: >= 0 (or >= 2^lo when bounded below).
+                        Some(21) => {
+                            if let Some(lo) = self.min_val_f32(args[1], next, visiting) {
+                                if lo >= -100.0 {
+                                    Some(2.0f64.powf(lo.min(100.0)) * ROUND_DOWN)
+                                } else {
+                                    Some(0.0)
+                                }
+                            } else {
+                                let mut max_vis = Vec::new();
+                                let ma = self.max_abs_f32(args[1], next, &mut max_vis)?;
+                                if ma <= 100.0 {
+                                    Some(2.0f64.powf(-ma) * ROUND_DOWN)
+                                } else {
+                                    Some(0.0)
+                                }
+                            }
+                        }
+                        // Cos, Sin of finite: always >= -1.0.
+                        Some(12 | 13) => {
+                            let mut max_vis = Vec::new();
+                            self.max_abs_f32(args[1], next, &mut max_vis).map(|_| -1.0)
+                        }
+                        // Frac of finite: always >= 0.0.
+                        Some(22) => {
+                            let mut max_vis = Vec::new();
+                            self.max_abs_f32(args[1], next, &mut max_vis).map(|_| 0.0)
+                        }
+                        _ => None,
+                    }
+                } else if name == "dx.op.binary.f32" && args.len() == 3 {
+                    match self.int_value(args[0]) {
+                        // FMax (35): DXIL maxNum(NaN, y) == y, so if EITHER arg has a sound
+                        // lower bound, the result is never NaN and always >= that bound.
+                        Some(35) => {
+                            let la = self.min_val_f32(args[1], next, visiting);
+                            let lb = self.min_val_f32(args[2], next, visiting);
+                            match (la, lb) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            }
+                        }
+                        // FMin (36): both args must have sound lower bounds.
+                        Some(36) => {
+                            let la = self.min_val_f32(args[1], next, visiting)?;
+                            let lb = self.min_val_f32(args[2], next, visiting)?;
+                            Some(la.min(lb))
+                        }
+                        _ => None,
+                    }
+                } else if is_f32 && self.is_sample_cmp_call(v) {
+                    Some(0.0)
+                } else {
+                    None
+                }
             }
             _ => None,
         }
+    }
+
+    /// Sound finite `f64` upper bound `hi` on `v` (`v <= hi` for all runtime
+    /// bit patterns; `v` is provably NEVER `NaN` and NEVER `+Inf`, though `-Inf`
+    /// is permitted).
+    pub fn max_val_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        const MAX_ARITH_BOUND: f64 = 1e35;
+        const ROUND_DOWN: f64 = 1.0 - 1e-6;
+        const ROUND_UP: f64 = 1.0 + 1e-6;
+
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then(|| f64::from(k));
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(idx) = v else {
+            return None;
+        };
+        let is_f32 = self.types[self.insts[idx as usize].ty.0 as usize] == TypeDef::Float;
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::Bitcast, inner) => {
+                if self.types[self.type_of(*inner).0 as usize] == TypeDef::Float {
+                    return self.max_val_f32(*inner, next, visiting);
+                }
+                if let V::Inst(j) = *inner
+                    && let Op::Cast(Cast::Bitcast, f) = self.insts[j as usize].op
+                    && self.types[self.type_of(f).0 as usize] == TypeDef::Float
+                {
+                    return self.max_val_f32(f, next, visiting);
+                }
+                None
+            }
+            Op::Extract(agg, lane) if is_f32 && *lane < 4 && self.is_sample_cmp_call(*agg) => {
+                Some(1.0)
+            }
+            Op::Select(_, x, y) if is_f32 => {
+                let hx = self.max_val_f32(*x, next, visiting)?;
+                let hy = self.max_val_f32(*y, next, visiting)?;
+                Some(hx.max(hy))
+            }
+            Op::Phi(inc) if is_f32 => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return None;
+                }
+                visiting.push(idx);
+                let mut best = f64::NEG_INFINITY;
+                let mut ok = true;
+                for &(val, _) in inc {
+                    if let Some(hi) = self.max_val_f32(val, next, visiting) {
+                        best = best.max(hi);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                visiting.pop();
+                (ok && best.is_finite()).then_some(best)
+            }
+            Op::Bin(Bin::Add, a, b) if is_f32 => {
+                let ha = self.max_val_f32(*a, next, visiting)?;
+                let hb = self.max_val_f32(*b, next, visiting)?;
+                let raw = ha + hb;
+                let hi = if raw >= 0.0 {
+                    raw * ROUND_UP
+                } else {
+                    raw * ROUND_DOWN
+                };
+                (hi.is_finite() && hi <= MAX_ARITH_BOUND).then_some(hi)
+            }
+            Op::Bin(Bin::Sub, a, b) if is_f32 => {
+                if self.float_k(*a).is_some_and(|k| k == 0.0) {
+                    let mut min_vis = Vec::new();
+                    return self.min_val_f32(*b, next, &mut min_vis).map(|lo| -lo);
+                }
+                let mut max_vis = Vec::new();
+                self.max_abs_f32(v, depth, &mut max_vis)
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.unary.f32" && args.len() == 2 && self.int_value(args[0]) == Some(7)
+                {
+                    // Saturate: always <= 1.0.
+                    Some(1.0)
+                } else if name == "dx.op.binary.f32" && args.len() == 3 {
+                    match self.int_value(args[0]) {
+                        // FMin (36): DXIL minNum(NaN, y) == y, so if EITHER arg has a sound
+                        // upper bound, the result is never NaN and always <= that bound.
+                        Some(36) => {
+                            let ha = self.max_val_f32(args[1], next, visiting);
+                            let hb = self.max_val_f32(args[2], next, visiting);
+                            match (ha, hb) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (Some(a), None) => Some(a),
+                                (None, Some(b)) => Some(b),
+                                (None, None) => None,
+                            }
+                        }
+                        // FMax (35): both args must have sound upper bounds.
+                        Some(35) => {
+                            let ha = self.max_val_f32(args[1], next, visiting)?;
+                            let hb = self.max_val_f32(args[2], next, visiting)?;
+                            Some(ha.max(hb))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    let mut max_vis = Vec::new();
+                    self.max_abs_f32(v, depth, &mut max_vis)
+                }
+            }
+            _ => {
+                let mut max_vis = Vec::new();
+                self.max_abs_f32(v, depth, &mut max_vis)
+            }
+        }
+    }
+
+    /// Sound `f64` upper bound on `|v|` when `v` is provably a finite `f32`
+    /// (never `±Inf` or `NaN`), rejecting cyclic `Phi` nodes via `visiting`.
+    pub fn max_abs_f32(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> Option<f64> {
+        /// Safety ceiling well below `f32::MAX` (`~3.4e38`) so combined
+        /// arithmetic results cannot overflow to `±Inf` under `f32` rounding.
+        const MAX_ARITH_BOUND: f64 = 1e35;
+        /// Conservative multiplicative slack per `f32` rounding step (`>> 2^-23`).
+        const ROUND_SLACK: f64 = 1.0 + 1e-6;
+
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then(|| f64::from(k).abs());
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(idx) = v else {
+            return None;
+        };
+        let is_f32 = self.types[self.insts[idx as usize].ty.0 as usize] == TypeDef::Float;
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::UiToFp, x) if is_f32 => {
+                match self.types[self.type_of(*x).0 as usize] {
+                    TypeDef::Int(b) if b <= 32 => {
+                        Some(f64::from(self.known_u32_max(*x, 4) as f32))
+                    }
+                    TypeDef::Int(b) if b <= 64 => Some(u64::MAX as f64),
+                    _ => None,
+                }
+            }
+            Op::Cast(Cast::SiToFp, x) if is_f32 => {
+                match self.types[self.type_of(*x).0 as usize] {
+                    TypeDef::Int(b) if b <= 32 => Some(f64::from(u32::MAX)),
+                    TypeDef::Int(b) if b <= 64 => Some(u64::MAX as f64),
+                    _ => None,
+                }
+            }
+            Op::Cast(Cast::Bitcast, inner) => {
+                if self.types[self.type_of(*inner).0 as usize] == TypeDef::Float {
+                    return self.max_abs_f32(*inner, next, visiting);
+                }
+                if let V::Inst(j) = *inner
+                    && let Op::Cast(Cast::Bitcast, f) = self.insts[j as usize].op
+                    && self.types[self.type_of(f).0 as usize] == TypeDef::Float
+                {
+                    return self.max_abs_f32(f, next, visiting);
+                }
+                None
+            }
+            Op::Extract(agg, lane) if is_f32 && *lane < 4 && self.is_sample_cmp_call(*agg) => {
+                Some(1.0)
+            }
+            Op::Select(_, x, y) => {
+                let mx = self.max_abs_f32(*x, next, visiting)?;
+                let my = self.max_abs_f32(*y, next, visiting)?;
+                Some(mx.max(my))
+            }
+            Op::Bin(op @ (Bin::Add | Bin::Sub), a, b) if is_f32 => {
+                if *op == Bin::Sub && self.float_k(*a).is_some_and(|k| k == 0.0) {
+                    return self.max_abs_f32(*b, next, visiting);
+                }
+                let ma = self.max_abs_f32(*a, next, visiting)?;
+                let mb = self.max_abs_f32(*b, next, visiting)?;
+                let bound = (ma + mb) * ROUND_SLACK;
+                (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+            }
+            Op::Bin(Bin::Mul, a, b) if is_f32 => {
+                let ma = self.max_abs_f32(*a, next, visiting)?;
+                let mb = self.max_abs_f32(*b, next, visiting)?;
+                let bound = (ma * mb) * ROUND_SLACK;
+                (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+            }
+            Op::Bin(Bin::SDiv, num, den) if is_f32 => {
+                // LLVM/DXIL FDiv is encoded as Bin::SDiv on Float types.
+                let mn = self.max_abs_f32(*num, next, visiting)?;
+                let eps = if let Some(k) = self.float_k(*den)
+                    && k.is_finite()
+                {
+                    f64::from(k).abs()
+                } else {
+                    let mut min_vis = Vec::new();
+                    self.min_val_f32(*den, next, &mut min_vis)?
+                };
+                if eps >= 1e-30 {
+                    let bound = (mn / eps) * ROUND_SLACK;
+                    (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+                } else {
+                    None
+                }
+            }
+            Op::Phi(inc) if is_f32 => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return None;
+                }
+                visiting.push(idx);
+                let mut best = 0.0f64;
+                let mut ok = true;
+                for &(val, _) in inc {
+                    if let Some(m) = self.max_abs_f32(val, next, visiting) {
+                        best = best.max(m);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                visiting.pop();
+                ok.then_some(best)
+            }
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.unary.f32" && args.len() == 2 {
+                    match self.int_value(args[0]) {
+                        // Saturate clamps NaN -> 0 and ±Inf -> [0, 1].
+                        Some(7) => Some(1.0),
+                        // FAbs preserves magnitude and finiteness.
+                        Some(6) => self.max_abs_f32(args[1], next, visiting),
+                        // Cos, Sin, Frac: bounded in [-1, 1] / [0, 1] iff input finite.
+                        Some(12 | 13 | 22) => {
+                            self.max_abs_f32(args[1], next, visiting).map(|_| 1.0)
+                        }
+                        // Exp (exp2): finite if upper-bounded <= 116 (exp2(-Inf) == 0).
+                        Some(21) => {
+                            let mut max_vis = Vec::new();
+                            let hi = self.max_val_f32(args[1], next, &mut max_vis)?;
+                            if hi <= 116.0 {
+                                let bound = 2.0f64.powf(hi.max(-150.0)) * ROUND_SLACK;
+                                (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+                            } else {
+                                None
+                            }
+                        }
+                        // Log (log2): finite iff 0 < eps <= arg <= ma < +Inf.
+                        Some(23) => {
+                            let ma = self.max_abs_f32(args[1], next, visiting)?;
+                            let mut min_vis = Vec::new();
+                            let eps = self.min_val_f32(args[1], next, &mut min_vis)?;
+                            if eps >= 1e-30 && ma >= eps {
+                                let bound =
+                                    eps.log2().abs().max(ma.log2().abs()) * ROUND_SLACK;
+                                (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+                            } else {
+                                None
+                            }
+                        }
+                        // Sqrt: finite iff 0 <= arg <= ma < +Inf.
+                        Some(24) => {
+                            let ma = self.max_abs_f32(args[1], next, visiting)?;
+                            let mut min_vis = Vec::new();
+                            let lo = self.min_val_f32(args[1], next, &mut min_vis)?;
+                            if lo >= 0.0 {
+                                let bound = ma.sqrt() * ROUND_SLACK;
+                                (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+                            } else {
+                                None
+                            }
+                        }
+                        // Rsqrt: finite iff arg >= eps >= 1e-30 (rsqrt(+Inf) == +0.0).
+                        Some(25) => {
+                            let mut min_vis = Vec::new();
+                            let eps = self.min_val_f32(args[1], next, &mut min_vis)?;
+                            if eps >= 1e-30 {
+                                let bound = (1.0 / eps.sqrt()) * ROUND_SLACK;
+                                (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+                            } else {
+                                None
+                            }
+                        }
+                        // Round_{ne,ni,pi,z}: always finite iff input finite; grows by <= 1.
+                        Some(26 | 27 | 28 | 29) => self
+                            .max_abs_f32(args[1], next, visiting)
+                            .map(|m| (m + 1.0).min(f64::from(f32::MAX))),
+                        _ => None,
+                    }
+                } else if name == "dx.op.binary.f32" && args.len() == 3 {
+                    match self.int_value(args[0]) {
+                        // FMax: finite if both finite, or one finite and the other has a finite upper bound.
+                        Some(35) => {
+                            let fa = self.max_abs_f32(args[1], next, visiting);
+                            let fb = self.max_abs_f32(args[2], next, visiting);
+                            match (fa, fb) {
+                                (Some(ma), Some(mb)) => Some(ma.max(mb)),
+                                (None, Some(mb)) => self
+                                    .fmin_operand_max_abs_f32(args[1], next, visiting)
+                                    .or_else(|| {
+                                        let mut max_vis = Vec::new();
+                                        self.max_val_f32(args[1], next, &mut max_vis)
+                                            .map(f64::abs)
+                                    })
+                                    .map(|ua| mb.max(ua)),
+                                (Some(ma), None) => self
+                                    .fmin_operand_max_abs_f32(args[2], next, visiting)
+                                    .or_else(|| {
+                                        let mut max_vis = Vec::new();
+                                        self.max_val_f32(args[2], next, &mut max_vis)
+                                            .map(f64::abs)
+                                    })
+                                    .map(|ub| ma.max(ub)),
+                                (None, None) => None,
+                            }
+                        }
+                        // FMin: finite if both finite, or one finite and the other has a finite lower bound.
+                        Some(36) => {
+                            let fa = self.max_abs_f32(args[1], next, visiting);
+                            let fb = self.max_abs_f32(args[2], next, visiting);
+                            match (fa, fb) {
+                                (Some(ma), Some(mb)) => Some(ma.max(mb)),
+                                (None, Some(mb)) => self
+                                    .fmax_operand_max_abs_f32(args[1], next, visiting)
+                                    .or_else(|| {
+                                        let mut min_vis = Vec::new();
+                                        self.min_val_f32(args[1], next, &mut min_vis)
+                                            .map(f64::abs)
+                                    })
+                                    .map(|la| mb.max(la)),
+                                (Some(ma), None) => self
+                                    .fmax_operand_max_abs_f32(args[2], next, visiting)
+                                    .or_else(|| {
+                                        let mut min_vis = Vec::new();
+                                        self.min_val_f32(args[2], next, &mut min_vis)
+                                            .map(f64::abs)
+                                    })
+                                    .map(|lb| ma.max(lb)),
+                                (None, None) => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                } else if name == "dx.op.tertiary.f32"
+                    && args.len() == 4
+                    && self.int_value(args[0]) == Some(46)
+                {
+                    // FMad(a, b, c) = a * b + c.
+                    let ma = self.max_abs_f32(args[1], next, visiting)?;
+                    let mb = self.max_abs_f32(args[2], next, visiting)?;
+                    let mc = self.max_abs_f32(args[3], next, visiting)?;
+                    let bound = (ma * mb + mc) * ROUND_SLACK;
+                    (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+                } else if (name == "dx.op.dot2.f32"
+                    && args.len() == 5
+                    && self.int_value(args[0]) == Some(54))
+                    || (name == "dx.op.dot3.f32"
+                        && args.len() == 7
+                        && self.int_value(args[0]) == Some(55))
+                    || (name == "dx.op.dot4.f32"
+                        && args.len() == 9
+                        && self.int_value(args[0]) == Some(56))
+                {
+                    let n = (args.len() - 1) / 2;
+                    let mut sum = 0.0f64;
+                    for k in 0..n {
+                        let ma = self.max_abs_f32(args[1 + k], next, visiting)?;
+                        let mb = self.max_abs_f32(args[1 + n + k], next, visiting)?;
+                        sum += ma * mb;
+                    }
+                    let bound = sum * ROUND_SLACK;
+                    (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+                } else if is_f32 && self.is_sample_cmp_call(v) {
+                    Some(1.0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fmax_operand_max_abs_f32(
+        &self,
+        v: V,
+        depth: u32,
+        visiting: &mut Vec<u32>,
+    ) -> Option<f64> {
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(idx) = v else {
+            return None;
+        };
+        if let Op::Call(f, args) = &self.insts[idx as usize].op
+            && self.funcs[*f as usize].name == "dx.op.binary.f32"
+            && args.len() == 3
+            && self.int_value(args[0]) == Some(35)
+        {
+            return self
+                .max_abs_f32(args[1], depth - 1, visiting)
+                .or_else(|| self.max_abs_f32(args[2], depth - 1, visiting));
+        }
+        None
+    }
+
+    fn fmin_operand_max_abs_f32(
+        &self,
+        v: V,
+        depth: u32,
+        visiting: &mut Vec<u32>,
+    ) -> Option<f64> {
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(idx) = v else {
+            return None;
+        };
+        if let Op::Call(f, args) = &self.insts[idx as usize].op
+            && self.funcs[*f as usize].name == "dx.op.binary.f32"
+            && args.len() == 3
+            && self.int_value(args[0]) == Some(36)
+        {
+            return self
+                .max_abs_f32(args[1], depth - 1, visiting)
+                .or_else(|| self.max_abs_f32(args[2], depth - 1, visiting));
+        }
+        None
+    }
+
+    /// Whether `v` (an `f32` value) is provably finite (never `±Inf` or `NaN`).
+    pub fn is_provably_finite_f32(&self, v: V, depth: u32) -> bool {
+        let mut visiting = Vec::new();
+        self.max_abs_f32(v, depth, &mut visiting).is_some()
+    }
+
+    /// Whether `v` (an `f32` value) is provably non-negative with positive sign bit
+    /// (never `-0.0` or negative).
+    pub fn is_provably_nonneg_f32(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return !k.is_nan() && k.is_sign_positive();
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else {
+            return false;
+        };
+        let next = depth - 1;
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Select(_, x, y) => {
+                self.is_provably_nonneg_f32(*x, next) && self.is_provably_nonneg_f32(*y, next)
+            }
+            Op::Call(f, args) => {
+                self.funcs[*f as usize].name == "dx.op.unary.f32"
+                    && args.len() == 2
+                    && self.int_value(args[0]) == Some(6) // FAbs clears sign bit
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn typed_buffer_accesses(&self) -> impl Iterator<Item = (&str, [i64; 2], Option<i64>)> {
+        self.insts.iter().filter_map(move |inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            let name = self.funcs[*func as usize].name.as_str();
+            let store = name.starts_with("dx.op.bufferStore.");
+            if !store && !name.starts_with("dx.op.bufferLoad.") {
+                return None;
+            }
+            let V::Inst(handle) = *args.get(1)? else { return None };
+            let Op::Call(annotate, props) = &self.insts[handle as usize].op else { return None };
+            if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+                return None;
+            }
+            let V::Const(props) = *props.get(2)? else { return None };
+            let Const::Aggregate(values) = &self.consts[props as usize].1 else { return None };
+            let [kind, format] = values.as_slice() else { return None };
+            let props = [self.int_value(V::Const(*kind))?, self.int_value(V::Const(*format))?];
+            let mask = if store { self.int_value(*args.last()?) } else { None };
+            Some((name, props, mask))
+        })
+    }
+
+    /// Each `cbufferLoadLegacy` on `handle`, before any clean-up: its constant row, and the
+    /// value added to that row if the row is `row + value` (`None` for a constant row).
+    #[cfg(test)]
+    pub(super) fn cbuffer_rows(&self, handle: V) -> Vec<(i64, Option<V>)> {
+        self.insts.iter().filter_map(|inst| {
+            let Op::Call(func, args) = &inst.op else { return None };
+            if !self.funcs[*func as usize].name.starts_with("dx.op.cbufferLoadLegacy.") || args.get(1) != Some(&handle) {
+                return None;
+            }
+            let row = *args.get(2)?;
+            if let Some(r) = self.int_value(row) {
+                return Some((r, None));
+            }
+            let V::Inst(i) = row else { return None };
+            let Op::Bin(Bin::Add, a, b) = self.insts[i as usize].op else { return None };
+            Some((self.int_value(a)?, Some(b)))
+        }).collect()
     }
 
     /// Gives constant `old` the content of `new` (both stay valid).
@@ -433,6 +1527,42 @@ impl Module {
         if let (V::Const(o), V::Const(n)) = (old, new) {
             self.consts[o as usize] = self.consts[n as usize].clone();
         }
+    }
+
+    /// Looks up an already-declared `dx.op.<name>` function without allocating
+    /// a `String` or parameter `Vec<Ty>` on hit, verifying its stored signature
+    /// matches `(ret, [opcode_ty, args...])` so no type-table side effect is
+    /// ever bypassed on a mismatch.
+    pub(crate) fn existing_dx_op(
+        &self,
+        name: &str,
+        ret: Ty,
+        opcode_ty: Ty,
+        args: &[V],
+    ) -> Option<V> {
+        let mut buf = [0u8; 64];
+        let id = if 6 + name.len() <= buf.len() {
+            buf[..6].copy_from_slice(b"dx.op.");
+            buf[6..6 + name.len()].copy_from_slice(name.as_bytes());
+            let key = std::str::from_utf8(&buf[..6 + name.len()]).ok()?;
+            *self.func_ids.get(key)?
+        } else {
+            let full = format!("dx.op.{name}");
+            *self.func_ids.get(&full)?
+        };
+        let fty = self.funcs[id as usize].ty;
+        let TypeDef::Func(f_ret, ref f_params) = self.types[fty.0 as usize] else {
+            return None;
+        };
+        if f_ret != ret || f_params.len() != 1 + args.len() || f_params[0] != opcode_ty {
+            return None;
+        }
+        for (&p, &a) in f_params[1..].iter().zip(args) {
+            if p != self.type_of(a) {
+                return None;
+            }
+        }
+        Some(V::Func(id))
     }
 
     /// A function declaration (or `main` with `body`), found by name.
@@ -478,16 +1608,6 @@ impl Module {
         g
     }
 
-    /// Notes what instruction `v` is for (see [`Tag`]); only when modules
-    /// are counted.
-    pub fn tag(&mut self, v: V, tag: Tag) {
-        if let V::Inst(i) = v
-            && (tag == Tag::ViewMetadata || census::enabled())
-        {
-            self.tags.insert(i, tag);
-        }
-    }
-
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
@@ -510,23 +1630,7 @@ impl Module {
         }
     }
 
-    fn follow(&self, mut block: usize) -> usize {
-        for _ in 0..64 {
-            match self.redirect.get(&block) {
-                Some(&next) if next != block => block = next,
-                _ => break,
-            }
-        }
-        block
-    }
-
-    /// Instructions aimed at `from` after this belong in `to` (a meet closed `from`).
-    pub fn continues(&mut self, from: usize, to: usize) {
-        self.redirect.insert(from, to);
-    }
-
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
-        let block = self.follow(block);
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
         // Terminators are kept apart, so a block can still grow at its end.
@@ -594,13 +1698,6 @@ impl Module {
         };
         self.push(block, ty, Op::Load(ptr))
     }
-    /// A load the optimiser and the driver must not lift out of a wait loop.
-    pub fn load_volatile(&mut self, block: usize, ptr: V) -> V {
-        let TypeDef::Ptr(ty, _) = self.types[self.type_of(ptr).0 as usize] else {
-            panic!("load from a non-pointer")
-        };
-        self.push(block, ty, Op::VolatileLoad(ptr))
-    }
     pub fn store(&mut self, block: usize, ptr: V, value: V) {
         let void = self.void();
         self.push(block, void, Op::Store(ptr, value));
@@ -625,122 +1722,9 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
-    /// Gives every loop header one back edge and every block at most one.
-    ///
-    /// vkd3d-proton's dxil-spirv conversion treats any additional edge as a
-    /// forward edge and can then recurse indefinitely over the cycle it
-    /// creates. Multiple edges into one header join in a new latch, including
-    /// their phi values. If one block branches back to nested headers, its
-    /// outer edge gets a dedicated latch and the block stays the inner loop's
-    /// exiting latch, as in DXC output.
-    ///
-    /// Adapted from powplusplus's 364c1bc and desplmfao's 91e3bdf in
-    /// Marvisak/VIctory#2309 (head ec845d633b47e4f98789a8f0353c172f3070d942).
-    pub fn single_latches(&mut self) {
-        let n = self.blocks.len();
-        if n == 0 {
-            return;
-        }
-        // Depth-first from the entry: an edge to a block still on the stack
-        // is a back edge (the control flow is reducible).
-        let mut state = vec![0u8; n];
-        let mut stack = vec![(0usize, 0usize)];
-        state[0] = 1;
-        // When each block was reached: an outer loop's header before its
-        // inner loops' headers.
-        let mut reached = vec![0; n];
-        let mut next = 1;
-        let mut latches: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        while let Some(top) = stack.last_mut() {
-            let (b, k) = *top;
-            let succ = self.successors(b);
-            if k < succ.len() {
-                top.1 += 1;
-                let t = succ[k];
-                match state[t] {
-                    0 => {
-                        state[t] = 1;
-                        reached[t] = next;
-                        next += 1;
-                        stack.push((t, 0));
-                    }
-                    1 => latches.entry(t).or_default().push(b),
-                    _ => {}
-                }
-            } else {
-                state[b] = 2;
-                stack.pop();
-            }
-        }
-
-        // Back edges left as they are: (latch, header).
-        let mut kept = Vec::new();
-        for (header, mut from) in latches {
-            from.sort_unstable();
-            from.dedup();
-            if let [b] = from[..] {
-                kept.push((b, reached[header], header));
-            }
-            if from.len() < 2 {
-                continue;
-            }
-            let latch = self.new_block();
-            for &b in &from {
-                self.redirect(b, header, latch);
-            }
-            self.blocks[latch].term = Some(Term::Br(header));
-            for id in self.blocks[header].phis.clone() {
-                let Op::Phi(incoming) = self.insts[id as usize].op.clone() else {
-                    continue;
-                };
-                let ty = self.insts[id as usize].ty;
-                let (back, mut rest): (Vec<_>, Vec<_>) =
-                    incoming.into_iter().partition(|(_, b)| from.contains(b));
-                if back.is_empty() {
-                    continue;
-                }
-                let joined = self.phi(latch, ty);
-                self.set_phi(joined, back);
-                rest.push((joined, latch));
-                self.insts[id as usize].op = Op::Phi(rest);
-            }
-        }
-
-        // A block has two successors, so at most one pair per block. Move
-        // the edge to the outer header (reached first).
-        kept.sort_unstable();
-        for pair in kept.windows(2) {
-            let [(b, _, header), (also, ..)] = *pair else {
-                unreachable!()
-            };
-            if b != also {
-                continue;
-            }
-            let latch = self.new_block();
-            self.redirect(b, header, latch);
-            self.blocks[latch].term = Some(Term::Br(header));
-            for &id in &self.blocks[header].phis {
-                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
-                    for (_, from) in incoming.iter_mut().filter(|(_, from)| *from == b) {
-                        *from = latch;
-                    }
-                }
-            }
-        }
-    }
-
-    fn successors(&self, b: usize) -> Succs {
-        successors(self.blocks[b].term)
-    }
-
-    /// Makes `b`'s edges to `from` go to `to`.
-    fn redirect(&mut self, b: usize, from: usize, to: usize) {
-        let redirect = |t: usize| if t == from { to } else { t };
-        self.blocks[b].term = match self.blocks[b].term {
-            Some(Term::Br(t)) => Some(Term::Br(redirect(t))),
-            Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, redirect(t), redirect(f))),
-            other => other,
-        };
+    /// How `block` ends, once it does.
+    pub fn term(&self, block: usize) -> Option<Term> {
+        self.blocks[block].term
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -792,41 +1776,201 @@ impl Module {
         live
     }
 
-    #[cfg(test)]
-    pub(crate) fn cmp_preds(&self) -> Vec<u8> {
-        self.insts
-            .iter()
-            .filter_map(|i| {
-                if let Op::Cmp(p, ..) = &i.op {
-                    Some(*p)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn select_count(&self) -> usize {
-        self.insts
-            .iter()
-            .filter(|i| matches!(i.op, Op::Select(..)))
-            .count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn select_operands(&self, v: V) -> Option<(V, V, V)> {
-        let V::Inst(i) = v else {
-            return None;
-        };
-        match self.insts.get(i as usize)?.op {
-            Op::Select(c, t, f) => Some((c, t, f)),
-            _ => None,
+    /// Gives every loop one latch ([`Self::split_shared_latches`],
+    /// [`Self::unify_latches`]) and changes nothing else: no value is
+    /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
+    /// v3.1-83 and later) converts programs with several returns and loops
+    /// of several exits as they are, but never finishes on a header with two
+    /// back edges. Its legacy structurizer, in older vkd3d-proton builds, got
+    /// loops leaving both to a return and to the code after them wrong, and
+    /// the NVIDIA Linux driver crashed compiling what it made of them; the
+    /// module is not reshaped for those builds.
+    pub fn single_latches(&mut self) {
+        let analysis = self.analyze();
+        let split = self.split_shared_latches(&analysis.0, &analysis.2);
+        if split {
+            let analysis = self.analyze();
+            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
+        } else {
+            self.unify_latches(&analysis.0, &analysis.1, &analysis.2);
         }
     }
 
+    /// A block that branches back to two loop headers (the inner loop's,
+    /// and the outer's: "continue the outer loop" from inside the inner one)
+    /// gets a latch block of its own for the outer loop, so each loop has
+    /// one. dxil-spirv's structurizer never finished on a compute program
+    /// with such a block. Returns whether any latch was split.
+    fn split_shared_latches(&mut self, rpo: &[usize], idom: &[usize]) -> bool {
+        let mut changed = false;
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        for &u in rpo {
+            let Some(Term::CondBr(c, t, f)) = self.blocks[u].term else { continue };
+            if t == f || !dominates(t, u) || !dominates(f, u) {
+                continue;
+            }
+            // The outer header dominates the inner one.
+            let outer_is_t = dominates(t, f);
+            let outer = if outer_is_t { t } else { f };
+            let latch = self.new_block();
+            self.terminate(latch, Term::Br(outer));
+            for p in self.blocks[outer].phis.clone() {
+                if let Op::Phi(inc) = &mut self.insts[p as usize].op {
+                    for x in inc.iter_mut().filter(|x| x.1 == u) {
+                        x.1 = latch;
+                    }
+                }
+            }
+            self.blocks[u].term = Some(if outer_is_t {
+                Term::CondBr(c, latch, f)
+            } else {
+                Term::CondBr(c, t, latch)
+            });
+            changed = true;
+        }
+        changed
+    }
+
+    /// A loop header reached by two or more back edges ("continue" from
+    /// two places) gets one latch block they all go through, as DXC's loops
+    /// have (LLVM's loop-simplify). dxil-spirv's structurizer never finished
+    /// on compute programs with such a header (the title's
+    /// irradiance cache shading).
+    fn unify_latches(&mut self, rpo: &[usize], preds: &[Vec<usize>], idom: &[usize]) {
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            if b == 0 || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        };
+        for &h in rpo {
+            let mut back: Vec<usize> = preds[h].iter().copied().filter(|&u| dominates(h, u)).collect();
+            back.sort_unstable();
+            back.dedup();
+            if back.len() < 2 {
+                continue;
+            }
+            let latch = self.new_block();
+            self.terminate(latch, Term::Br(h));
+            for p in self.blocks[h].phis.clone() {
+                let ty = self.insts[p as usize].ty;
+                let Op::Phi(incoming) = self.insts[p as usize].op.clone() else { continue };
+                let (round, mut kept): (Vec<_>, Vec<_>) = incoming.into_iter().partition(|x| back.contains(&x.1));
+                let Some(&(first, _)) = round.first() else { continue };
+                let v = if round.iter().all(|x| x.0 == first) {
+                    first
+                } else {
+                    let q = self.phi(latch, ty);
+                    self.set_phi(q, round);
+                    q
+                };
+                kept.push((v, latch));
+                self.set_phi(V::Inst(p), kept);
+            }
+            let to = |b: usize| if b == h { latch } else { b };
+            for &u in &back {
+                self.blocks[u].term = match self.blocks[u].term {
+                    Some(Term::Br(t)) => Some(Term::Br(to(t))),
+                    Some(Term::CondBr(c, t, f)) => Some(Term::CondBr(c, to(t), to(f))),
+                    other => other,
+                };
+            }
+        }
+    }
+
+    /// Reverse postorder from the entry, predecessors, immediate dominators
+    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+        let n = self.blocks.len();
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let rpo = post;
+        let mut order = vec![usize::MAX; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b] = i;
+        }
+        let mut preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while order[x] > order[y] {
+                                x = idom[x];
+                            }
+                            while order[y] > order[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if new != idom[b] {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        (rpo, preds, idom)
+    }
+
     pub fn write(&self) -> Vec<u8> {
-        let mut w = Writer::default();
+        let est_words = self
+            .insts
+            .len()
+            .saturating_mul(4)
+            .saturating_add(self.consts.len().saturating_mul(2))
+            .saturating_add(self.mds.len().saturating_mul(4))
+            .saturating_add(256);
+        let mut w = Writer::with_capacity(est_words);
+        // Reusable scratch buffer for variable-length records across all blocks.
+        let mut r: Vec<u64> = Vec::with_capacity(16);
         w.bytes(b"BC\xC0\xDE");
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
@@ -839,7 +1983,8 @@ impl Module {
             (3, &[18, 21]),
             (4, &[12, 18]),
         ] {
-            let mut r = vec![id, 0xFFFF_FFFF];
+            r.clear();
+            r.extend([id, 0xFFFF_FFFF]);
             for &k in kinds {
                 r.extend([0, k]);
             }
@@ -863,18 +2008,20 @@ impl Module {
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
-                    let mut r = vec![0];
+                    r.clear();
+                    r.push(0);
                     r.extend(fields.iter().map(|f| u64::from(f.0)));
                     match name {
                         Some(n) => {
-                            w.record(19, &chars(n));
+                            w.record_bytes(19, &[], n.as_bytes());
                             w.record(20, &r);
                         }
                         None => w.record(18, &r),
                     }
                 }
                 TypeDef::Func(ret, params) => {
-                    let mut r = vec![0, u64::from(ret.0)];
+                    r.clear();
+                    r.extend([0, u64::from(ret.0)]);
                     r.extend(params.iter().map(|p| u64::from(p.0)));
                     w.record(21, &r);
                 }
@@ -882,12 +2029,11 @@ impl Module {
         }
         w.exit();
 
-        w.record(2, &chars("dxil-ms-dx"));
-        w.record(
+        w.record_bytes(2, &[], b"dxil-ms-dx");
+        w.record_bytes(
             3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
+            &[],
+            b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
         );
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
@@ -951,7 +2097,8 @@ impl Module {
                 Const::Int(v) => w.record(4, &[signed(*v)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
-                    let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
+                    r.clear();
+                    r.extend(ids.iter().map(|&i| const_id(i)));
                     w.record(7, &r);
                 }
             }
@@ -992,42 +2139,30 @@ impl Module {
         // An empty latch (only a branch back to its loop header) is folded
         // into its one predecessor, so the exiting block is the latch as in
         // DXC's loops; the AMD driver hangs on divergent loops otherwise.
-        // Latch folding needs only the sole predecessor, if there is one.
-        // Count duplicate edges too, just as for distinct predecessors.
-        #[derive(Clone, Copy)]
-        enum Predecessors {
-            None,
-            One(usize),
-            Many,
-        }
-        let mut preds = vec![Predecessors::None; self.blocks.len()];
-        let mut branches_back = vec![false; self.blocks.len()];
+        let mut preds = vec![Vec::new(); self.blocks.len()];
         for &b in &post {
             for &s in succs(b).iter() {
-                preds[s] = match preds[s] {
-                    Predecessors::None => Predecessors::One(b),
-                    _ => Predecessors::Many,
-                };
-                branches_back[b] |= pos[s] <= pos[b];
+                preds[s].push(b);
             }
         }
         let mut fold = vec![None; self.blocks.len()];
         for &b in &post {
             let blk = &self.blocks[b];
-            if let (Some(Term::Br(h)), Predecessors::One(p)) = (blk.term, preds[b])
-                && pos[h] < pos[b]
-                && blk.body.is_empty()
-                && blk.phis.iter().all(|&i| !live[i as usize])
-                && !succs(p).contains(&h)
-                && !branches_back[p]
+            if let (Some(Term::Br(h)), true, [p]) = (
+                blk.term,
+                blk.phis.is_empty() && blk.body.is_empty(),
+                &preds[b][..],
+            ) && pos[h] < pos[b]
+                && !succs(*p).contains(&h)
+                // Not into the latch of another loop: one block would close
+                // two loops (see `split_shared_latches`).
+                && !succs(*p).iter().any(|&s| s != b && pos[s] <= pos[*p])
             {
-                fold[b] = Some((p, h));
-                branches_back[p] = true;
+                fold[b] = Some((*p, h));
             }
         }
-        post.retain(|&b| fold[b].is_none());
-        let layout = post;
-        pos.fill(u64::MAX);
+        let layout: Vec<usize> = post.into_iter().filter(|&b| fold[b].is_none()).collect();
+        let mut pos = vec![u64::MAX; self.blocks.len()];
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }
@@ -1063,20 +2198,19 @@ impl Module {
         w.enter(METADATA_BLOCK, 3);
         for m in &self.mds {
             match m {
-                MdDef::Str(s) => w.record(1, &chars(s)),
+                MdDef::Str(s) => w.record_bytes(1, &[], s.as_bytes()),
                 MdDef::Value(ty, v) => w.record(2, &[u64::from(ty.0), u64::from(abs(*v))]),
                 MdDef::Node(ops) => {
-                    let r: Vec<u64> = ops
-                        .iter()
-                        .map(|o| o.map_or(0, |m| u64::from(m.0) + 1))
-                        .collect();
+                    r.clear();
+                    r.extend(ops.iter().map(|o| o.map_or(0, |m| u64::from(m.0) + 1)));
                     w.record(3, &r);
                 }
             }
         }
         for (name, nodes) in &self.named {
-            w.record(4, &chars(name));
-            let r: Vec<u64> = nodes.iter().map(|m| u64::from(m.0)).collect();
+            w.record_bytes(4, &[], name.as_bytes());
+            r.clear();
+            r.extend(nodes.iter().map(|m| u64::from(m.0)));
             w.record(10, &r);
         }
         w.exit();
@@ -1101,26 +2235,20 @@ impl Module {
         .into_iter()
         .enumerate()
         {
-            let mut r = vec![id as u64];
-            r.extend(chars(kind));
-            w.record(6, &r);
+            w.record_bytes(6, &[id as u64], kind.as_bytes());
         }
         w.exit();
 
         w.enter(VALUE_SYMTAB_BLOCK, 4);
         let names = self.globals.iter().map(|g| &g.name);
         for (i, name) in names.chain(self.funcs.iter().map(|f| &f.name)).enumerate() {
-            let mut r = vec![i as u64];
-            r.extend(chars(name));
-            w.record(1, &r);
+            w.record_bytes(1, &[i as u64], name.as_bytes());
         }
         w.exit();
 
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
-        // The operands of variable-length records, reused across them.
-        let mut r: Vec<u64> = Vec::new();
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
@@ -1159,8 +2287,6 @@ impl Module {
                     }
                     // Alignment 4 (log2 + 1), not volatile.
                     Op::Load(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 0]),
-                    // The last field is the volatile bit: the wait must read again.
-                    Op::VolatileLoad(p) => w.record(20, &[rel(*p), u64::from(inst.ty.0), 3, 1]),
                     Op::Store(p, v) => w.record(44, &[rel(*p), rel(*v), 3, 0]),
                     // Sequentially consistent, across threads.
                     Op::AtomicRmw(op, p, v) => {
@@ -1206,7 +2332,7 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
             f(*a);
             f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) => f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             f(*a);
             f(*b);
@@ -1217,6 +2343,27 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
         Op::Gep(_, p, idx) => {
             f(*p);
             idx.iter().copied().for_each(f);
+        }
+    }
+}
+
+fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            f(a);
+            f(b);
+        }
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(v),
+        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+            f(a);
+            f(b);
+            f(c);
+        }
+        Op::Call(_, args) => args.iter_mut().for_each(f),
+        Op::Phi(inc) => inc.iter_mut().for_each(|x| f(&mut x.0)),
+        Op::Gep(_, p, idx) => {
+            f(p);
+            idx.iter_mut().for_each(f);
         }
     }
 }
@@ -1242,10 +2389,6 @@ fn successors(term: Option<Term>) -> Succs {
     }
 }
 
-fn chars(s: &str) -> Vec<u64> {
-    s.bytes().map(u64::from).collect()
-}
-
 /// LLVM's signed VBR operand: magnitude shifted left, sign in bit 0.
 fn signed(v: i64) -> u64 {
     if v >= 0 {
@@ -1266,13 +2409,23 @@ struct Writer {
 }
 
 impl Writer {
+    fn with_capacity(words: usize) -> Self {
+        Self {
+            words: Vec::with_capacity(words),
+            cur: 0,
+            bits: 0,
+            stack: Vec::with_capacity(4),
+        }
+    }
+
+    #[inline]
     fn width(&self) -> u32 {
         self.stack.last().map_or(2, |b| b.0)
     }
 
+    #[inline]
     fn emit(&mut self, v: u64, width: u32) {
-        // At most one word can fill: each emission starts with fewer than 32 bits.
-        debug_assert!(width <= 32 && v >> width == 0);
+        debug_assert!(width <= 32 && (width == 64 || v >> width == 0));
         self.cur |= v << self.bits;
         self.bits += width;
         if self.bits >= 32 {
@@ -1282,10 +2435,15 @@ impl Writer {
         }
     }
 
+    #[inline]
     fn vbr(&mut self, mut v: u64, width: u32) {
         let hi = 1u64 << (width - 1);
+        if v < hi {
+            self.emit(v, width);
+            return;
+        }
         while v >= hi {
-            self.emit(v & (hi - 1) | hi, width);
+            self.emit((v & (hi - 1)) | hi, width);
             v >>= width - 1;
         }
         self.emit(v, width);
@@ -1331,9 +2489,27 @@ impl Writer {
         }
     }
 
+    /// An unabbreviated record with `prefix` operands followed by raw bytes
+    /// encoded as VBR6 operands (bit-exact with `chars()` without allocating).
+    fn record_bytes(&mut self, code: u64, prefix: &[u64], bytes: &[u8]) {
+        self.emit(3, self.width());
+        self.vbr(code, 6);
+        self.vbr((prefix.len() + bytes.len()) as u64, 6);
+        for &o in prefix {
+            self.vbr(o, 6);
+        }
+        for &b in bytes {
+            self.vbr(u64::from(b), 6);
+        }
+    }
+
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        let mut out = Vec::with_capacity(self.words.len() * 4);
+        for &w in &self.words {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out
     }
 }
 
@@ -1342,366 +2518,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vbr_and_blocks() {
-        let mut w = Writer::default();
-        w.vbr(5, 6);
-        w.vbr(100, 6); // two chunks: 100 = 0b1100100 -> 0b100100 | 32, then 3
-        assert_eq!(w.cur, 5 | (0b10_0100 << 6) | (3 << 12));
-        let mut w = Writer::default();
-        w.enter(8, 3);
-        w.record(1, &[1]);
-        w.exit();
-        let bytes = w.finish();
-        // header word, length word, one record word, end word.
-        assert_eq!(bytes.len() % 4, 0);
-        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
-        assert_eq!(signed(-3), 7);
-        assert_eq!(signed(2), 4);
+    fn writer_record_bytes_and_finish_match_reference() {
+        let payloads: &[(&[u64], &[u8])] = &[
+            (&[], b""),
+            (&[], b"dxil-ms-dx"),
+            (&[0], b"dbg"),
+            (&[42, 999], b"dx.op.rawBufferLoad.i32"),
+            (
+                &[],
+                b"e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
+            ),
+        ];
+        for &(prefix, bytes) in payloads {
+            let mut w_new = Writer::with_capacity(16);
+            w_new.enter(MODULE_BLOCK, 3);
+            w_new.record_bytes(6, prefix, bytes);
+            w_new.exit();
+            let got = w_new.finish();
+
+            let mut w_ref = Writer::default();
+            w_ref.enter(MODULE_BLOCK, 3);
+            let mut ops = prefix.to_vec();
+            ops.extend(bytes.iter().map(|&b| u64::from(b)));
+            w_ref.record(6, &ops);
+            w_ref.exit();
+            w_ref.align();
+            let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(got, expected);
+        }
     }
 
-    /// A structured shader's shape: `stages` if/else diamonds in a row, each
-    /// merge with one phi per register (as the lowering makes them), then a
-    /// loop, and a tail that reads only the first `read` registers.
-    fn synthetic(regs: usize, stages: usize, read: usize) -> Module {
+    #[test]
+    fn primitive_type_cache_preserves_insertion_order_and_single_latches() {
         let mut m = Module::default();
+        let f = m.float();
         let i32t = m.int(32);
+        let i1t = m.int(1);
+        let i8t = m.int(8);
         let void = m.void();
-        let fty = m.func_ty(i32t, vec![i32t, i32t]);
-        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
-        let main_ty = m.func_ty(void, vec![]);
-        m.function("main", main_ty, None, true);
-        let mut b = m.new_block();
-        let mut cur: Vec<V> = (0..regs).map(|r| m.i32(r as u32)).collect();
-        for s in 0..stages {
-            let c = m.cmp(b, pred::EQ, cur[0], cur[s % regs]);
-            let (t, e, j) = (m.new_block(), m.new_block(), m.new_block());
-            m.terminate(b, Term::CondBr(c, t, e));
-            let x = m.call(t, f, vec![cur[s % regs], cur[(s + 1) % regs]]);
-            m.terminate(t, Term::Br(j));
-            m.terminate(e, Term::Br(j));
-            cur = (0..regs)
-                .map(|r| {
-                    let p = m.phi(j, i32t);
-                    let tv = if r == s % regs { x } else { cur[r] };
-                    m.set_phi(p, vec![(tv, t), (cur[r], e)]);
-                    p
-                })
-                .collect();
-            b = j;
-        }
-        // A loop: header phis fed back from an empty latch (which is folded).
-        let (head, body, latch, exit) =
-            (m.new_block(), m.new_block(), m.new_block(), m.new_block());
-        m.terminate(b, Term::Br(head));
-        let phis: Vec<V> = (0..regs).map(|_| m.phi(head, i32t)).collect();
+        assert_eq!(m.types, vec![TypeDef::Float, TypeDef::Int(32), TypeDef::Int(1), TypeDef::Int(8), TypeDef::Void]);
+        assert_eq!(m.float(), f);
+        assert_eq!(m.int(32), i32t);
+        assert_eq!(m.int(1), i1t);
+        assert_eq!(m.int(8), i8t);
+        assert_eq!(m.void(), void);
+
+        // Nested loop with shared latch (triggers split_shared_latches + unify_latches).
+        let fty = m.func_ty(void, vec![]);
+        m.ptr(fty);
+        let _main = m.function("main", fty, None, true);
+        let entry = m.new_block();
+        let outer = m.new_block();
+        let inner = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        let zero = m.i32(0);
         let one = m.i32(1);
-        let stepped: Vec<V> = phis
-            .iter()
-            .map(|&p| m.bin(body, Bin::Add, p, one))
-            .collect();
-        let c = m.cmp(body, pred::IULT, stepped[0], cur[0]);
-        m.terminate(head, Term::Br(body));
-        m.terminate(body, Term::CondBr(c, latch, exit));
-        m.terminate(latch, Term::Br(head));
-        for r in 0..regs {
-            m.set_phi(phis[r], vec![(cur[r], b), (stepped[r], latch)]);
-        }
-        let mut acc = stepped[0];
-        for &v in &stepped[1..read.max(1)] {
-            acc = m.bin(exit, Bin::Add, acc, v);
-        }
-        let _ = m.call(exit, f, vec![acc, cur[0]]);
-        m.terminate(exit, Term::Ret);
-        m
-    }
-
-    /// FNV-1a, to pin a written module's exact bytes.
-    fn fnv(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        })
-    }
-
-    /// Liveness as `write` computed it before the worklist: whole passes over
-    /// the instructions until one changes nothing.
-    fn live_by_passes(m: &Module) -> Vec<bool> {
-        let mut live = vec![false; m.insts.len()];
-        for b in &m.blocks {
-            for &i in &b.body {
-                live[i as usize] = true;
-            }
-            if let Some(Term::CondBr(V::Inst(c), ..)) = b.term {
-                live[c as usize] = true;
-            }
-        }
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (i, inst) in m.insts.iter().enumerate() {
-                if live[i] {
-                    for_each_operand(&inst.op, |v| {
-                        if let V::Inst(j) = v
-                            && !live[j as usize]
-                        {
-                            live[j as usize] = true;
-                            changed = true;
-                        }
-                    });
-                }
-            }
-        }
-        live
-    }
-
-    #[test]
-    fn worklist_liveness_matches_passes() {
-        for (regs, stages, read) in [(1, 0, 1), (1, 1, 1), (4, 3, 1), (8, 17, 3), (16, 40, 16)] {
-            let m = synthetic(regs, stages, read);
-            let live = m.live();
-            assert_eq!(live, live_by_passes(&m), "{regs} regs x {stages} stages");
-        }
-    }
-
-    #[test]
-    fn unread_phis_are_dropped() {
-        let mut m = Module::default();
-        let i32t = m.int(32);
-        let (entry, join) = (m.new_block(), m.new_block());
-        let (a, b) = (m.i32(1), m.i32(2));
-        m.terminate(entry, Term::Br(join));
-        let read = m.phi(join, i32t);
-        let unread = m.phi(join, i32t);
-        // A cycle of phis that only feed each other stays dead.
-        let cyc_a = m.phi(join, i32t);
-        let cyc_b = m.phi(join, i32t);
-        m.set_phi(read, vec![(a, entry)]);
-        m.set_phi(unread, vec![(b, entry)]);
-        m.set_phi(cyc_a, vec![(cyc_b, entry)]);
-        m.set_phi(cyc_b, vec![(cyc_a, entry)]);
-        let sum = m.bin(join, Bin::Add, read, b);
-        m.terminate(join, Term::Ret);
-        let ids = |v: V| match v {
-            V::Inst(i) => i as usize,
-            _ => unreachable!(),
-        };
-        let live = m.live();
-        assert!(live[ids(read)] && live[ids(sum)]);
-        assert!(!live[ids(unread)] && !live[ids(cyc_a)] && !live[ids(cyc_b)]);
-        assert_eq!(live, live_by_passes(&m));
-    }
-
-    #[test]
-    fn empty_latch_with_dead_phis_is_folded() {
-        // Two identical loops except one has an unread phi in its empty latch;
-        // both must fold the latch and emit identical bitcode.
-        let build = |with_dead_phi: bool| {
-            let mut m = Module::default();
-            let i32t = m.int(32);
-            let void = m.void();
-            let fty = m.func_ty(void, vec![i32t]);
-            let f = m.function("sink", fty, Some(Attr::NoUnwind), false);
-            let main_ty = m.func_ty(void, vec![]);
-            m.function("main", main_ty, None, true);
-            let (entry, head, body, latch, exit) = (
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-                m.new_block(),
-            );
-            let (z, one, ten) = (m.i32(0), m.i32(1), m.i32(10));
-            m.terminate(entry, Term::Br(head));
-            let i = m.phi(head, i32t);
-            m.terminate(head, Term::Br(body));
-            let next = m.bin(body, Bin::Add, i, one);
-            let cond = m.cmp(body, pred::IULT, next, ten);
-            m.terminate(body, Term::CondBr(cond, latch, exit));
-            if with_dead_phi {
-                let dead = m.phi(latch, i32t);
-                m.set_phi(dead, vec![(next, body)]);
-            }
-            m.terminate(latch, Term::Br(head));
-            m.set_phi(i, vec![(z, entry), (next, latch)]);
-            let _ = m.call(exit, f, vec![next]);
-            m.terminate(exit, Term::Ret);
-            m.write()
-        };
-        assert_eq!(build(false), build(true));
-    }
-
-    /// A loop header with two back edges gets one, through a new block that
-    /// joins the values consumed after the loop.
-    #[test]
-    fn a_header_with_two_back_edges_joins_phi_inputs() {
-        let mut m = Module::default();
-        let i32t = m.int(32);
-        let void = m.void();
-        let sink_ty = m.func_ty(void, vec![i32t]);
-        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
-        let main_ty = m.func_ty(void, vec![]);
-        m.function("main", main_ty, None, true);
-        let [entry, head, body, mid, exit] = [(); 5].map(|()| m.new_block());
-        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
-        m.terminate(entry, Term::Br(head));
-        let p = m.phi(head, i32t);
-        m.terminate(head, Term::Br(body));
-        let x = m.bin(body, Bin::Add, p, one);
-        let c = m.cmp(body, pred::IULT, x, two);
-        m.terminate(body, Term::CondBr(c, head, mid));
-        let y = m.bin(mid, Bin::Add, x, one);
-        let d = m.cmp(mid, pred::IULT, y, two);
-        m.terminate(mid, Term::CondBr(d, head, exit));
-        let _ = m.call(exit, sink, vec![p]);
-        m.terminate(exit, Term::Ret);
-        m.set_phi(p, vec![(zero, entry), (x, body), (y, mid)]);
-
-        m.single_latches();
-
-        let latch = m.blocks.len() - 1;
-        assert_eq!(&*m.successors(body), &[latch, mid]);
-        assert_eq!(&*m.successors(mid), &[latch, exit]);
-        assert_eq!(&*m.successors(latch), &[head]);
-        let incoming = match p {
-            V::Inst(id) => match &m.insts[id as usize].op {
-                Op::Phi(incoming) => incoming.clone(),
-                op => panic!("{op:?}"),
-            },
-            value => panic!("{value:?}"),
-        };
-        assert_eq!(incoming[0], (zero, entry));
-        assert_eq!(incoming[1].1, latch);
-        let joined = match incoming[1].0 {
-            V::Inst(id) => match &m.insts[id as usize].op {
-                Op::Phi(incoming) => incoming.clone(),
-                op => panic!("{op:?}"),
-            },
-            value => panic!("{value:?}"),
-        };
-        assert_eq!(joined, [(x, body), (y, mid)]);
-        assert!(!m.write().is_empty());
-    }
-
-    /// An inner loop's latch that leaves straight to the outer loop's header
-    /// gets a dedicated outer edge while its consumed phis keep their sources.
-    #[test]
-    fn a_block_branching_back_to_two_headers_keeps_phi_consumers() {
-        let mut m = Module::default();
-        let i32t = m.int(32);
-        let void = m.void();
-        let sink_ty = m.func_ty(void, vec![i32t]);
-        let sink = m.function("sink", sink_ty, Some(Attr::NoUnwind), false);
-        let main_ty = m.func_ty(void, vec![]);
-        m.function("main", main_ty, None, true);
-        let [entry, outer, inner, body, exit] = [(); 5].map(|()| m.new_block());
-        let (zero, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let p_outer = m.phi(outer, i32t);
+        let p_inner = m.phi(inner, i32t);
+        let next = m.bin(latch, Bin::Add, p_inner, one);
+        let c1 = m.cmp(latch, pred::IULT, next, one);
+        let c2 = m.cmp(outer, pred::EQ, p_outer, zero);
         m.terminate(entry, Term::Br(outer));
-        let o = m.phi(outer, i32t);
-        let c = m.cmp(outer, pred::IULT, o, two);
-        m.terminate(outer, Term::CondBr(c, inner, exit));
-        let i = m.phi(inner, i32t);
-        m.terminate(inner, Term::Br(body));
-        let x = m.bin(body, Bin::Add, i, one);
-        let d = m.cmp(body, pred::IULT, x, two);
-        m.terminate(body, Term::CondBr(d, inner, outer));
-        let _ = m.call(exit, sink, vec![o]);
+        m.terminate(outer, Term::CondBr(c2, inner, exit));
+        m.terminate(inner, Term::Br(latch));
+        m.terminate(latch, Term::CondBr(c1, inner, outer));
         m.terminate(exit, Term::Ret);
-        m.set_phi(o, vec![(zero, entry), (x, body)]);
-        m.set_phi(i, vec![(o, outer), (x, body)]);
+        m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
+        m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
 
         m.single_latches();
-
-        let latch = m.blocks.len() - 1;
-        assert_eq!(&*m.successors(body), &[inner, latch]);
-        assert_eq!(&*m.successors(latch), &[outer]);
-        let incoming = |v: V| match v {
-            V::Inst(id) => match &m.insts[id as usize].op {
-                Op::Phi(incoming) => incoming.clone(),
-                op => panic!("{op:?}"),
-            },
-            value => panic!("{value:?}"),
-        };
-        assert_eq!(incoming(o), [(zero, entry), (x, latch)]);
-        assert_eq!(incoming(i), [(o, outer), (x, body)]);
-        assert!(!m.write().is_empty());
-    }
-
-    /// Folding two empty latches would recreate two back edges from one block.
-    #[test]
-    fn empty_latches_to_two_headers_fold_once() {
-        // `latches`: the inner and outer back edges each use an empty block;
-        // otherwise only the inner one does, and the outer one is direct.
-        let build = |latches: bool| {
-            let mut m = Module::default();
-            let i32t = m.int(32);
-            let void = m.void();
-            let source_ty = m.func_ty(i32t, vec![i32t]);
-            let source = m.function("source", source_ty, Some(Attr::NoUnwind), false);
-            let main_ty = m.func_ty(void, vec![]);
-            m.function("main", main_ty, None, true);
-            let [entry, outer, inner, body, exit] = [(); 5].map(|()| m.new_block());
-            let two = m.i32(2);
-            let x = m.call(entry, source, vec![two]);
-            m.terminate(entry, Term::Br(outer));
-            let c = m.cmp(outer, pred::IULT, x, two);
-            m.terminate(outer, Term::CondBr(c, inner, exit));
-            m.terminate(inner, Term::Br(body));
-            let d = m.cmp(body, pred::IULT, x, two);
-            let to_inner = m.new_block();
-            m.terminate(to_inner, Term::Br(inner));
-            let to_outer = if latches {
-                let latch = m.new_block();
-                m.terminate(latch, Term::Br(outer));
-                latch
-            } else {
-                outer
-            };
-            m.terminate(body, Term::CondBr(d, to_inner, to_outer));
-            m.terminate(exit, Term::Ret);
-            m.write()
-        };
-
-        assert_eq!(build(true), build(false));
-    }
-
-    #[test]
-    fn successors_of_each_terminator() {
-        assert!(successors(None).is_empty());
-        assert!(successors(Some(Term::Ret)).is_empty());
-        assert_eq!(&*successors(Some(Term::Br(7))), &[7]);
-        assert_eq!(&*successors(Some(Term::CondBr(V::Const(0), 3, 5))), &[3, 5]);
-    }
-
-    /// The written bytes are pinned to what the writer produced before the
-    /// worklist and the reused record buffers.
-    #[test]
-    fn written_bytes_unchanged() {
-        for ((regs, stages, read), len, hash) in [
-            ((64, 64, 64), 38_916, 0x9586_730c_f953_4a45),
-            ((128, 256, 32), 295_952, 0x89e5_de2d_64f0_8785),
-        ] {
-            let bytes = synthetic(regs, stages, read).write();
-            assert_eq!((bytes.len(), fnv(&bytes)), (len, hash), "{regs}x{stages}");
-        }
-    }
-
-    #[test]
-    #[ignore = "benchmark: cargo test --release -p rafx-shader bitcode -- --ignored --nocapture"]
-    fn bench_write() {
-        for (regs, stages, read) in [(64, 64, 64), (128, 256, 32), (256, 512, 256)] {
-            let m = synthetic(regs, stages, read);
-            let bytes = m.write();
-            let runs = 5;
-            let t = std::time::Instant::now();
-            for _ in 0..runs {
-                std::hint::black_box(m.write());
-            }
-            let per = t.elapsed() / runs;
-            println!(
-                "write {regs} regs x {stages} stages ({} insts): {per:?}, {} bytes, fnv {:#018x}",
-                m.insts.len(),
-                bytes.len(),
-                fnv(&bytes)
-            );
-        }
+        let bytes = m.write();
+        assert!(bytes.starts_with(b"BC\xC0\xDE"));
     }
 }

@@ -96,3 +96,6 @@ Thumbs.db
 
 # Local reference folder containing third-party binaries/DLLs (larp, DLSS, FSR, D3D12)
 /Projeto Burro/
+
+/dist/
+/sdk/
