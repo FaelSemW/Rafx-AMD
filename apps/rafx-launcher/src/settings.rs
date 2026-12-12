@@ -338,7 +338,7 @@ impl RecordThreads {
 pub const STREAM_BUDGETS: [u32; 5] = [0, 1500, 2000, 2500, 3000];
 
 /// The project's address, for the launcher's Discord presence and about card.
-pub const REPO_URL: &str = "https://github.com/FaelSemW";
+pub const REPO_URL: &str = "https://github.com/FaelSemW/Rafx-AMD";
 
 /// The folder everything Rafx keeps for the user lives in.
 pub fn base_dir() -> PathBuf {
